@@ -4,6 +4,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/** Public source API version. Rebuild library and consumers together. */
+#define TINYLOG_VERSION_MAJOR 1
+#define TINYLOG_VERSION_MINOR 0
+#define TINYLOG_VERSION_PATCH 0
+#define TINYLOG_VERSION_STRING "1.0.0"
+
+/** Severity of a record. Use TINYLOG_FILTER_* for preprocessor thresholds. */
+
 typedef enum {
     TINYLOG_LEVEL_DEBUG = 0,
     TINYLOG_LEVEL_INFO,
@@ -107,57 +115,63 @@ typedef enum {
 #error "TINYLOG_ENABLE_STDOUT must be 0 or 1"
 #endif
 
-/* Consume data synchronously and return bytes written. Length includes the
- * newline, not the trailing NUL. The buffer expires when the callback returns. */
+/** Consume length bytes synchronously and return the number accepted.
+ * Length includes the newline, not the trailing NUL. Do not retain data or
+ * reenter the logger. A short write is a failure and is never retried. */
 typedef size_t (*tinylog_output_t)(const char *data, size_t length, void *context);
 
-/* Caller owns context. NULL output restores the configured default. */
+/** Register an output and caller-owned context before starting producers.
+ * NULL output restores stdout, or no sink if TINYLOG_ENABLE_STDOUT is 0. */
 void tinylog_set_output(tinylog_output_t output, void *context);
 
 typedef enum {
     TINYLOG_OK = 0,
-    TINYLOG_TRUNCATED,
-    TINYLOG_FORMAT_ERROR,
-    TINYLOG_OUTPUT_ERROR,
-    TINYLOG_QUEUE_FULL,
-    TINYLOG_NOT_STARTED
+    TINYLOG_TRUNCATED = 1,    /**< Record shortened, final newline preserved. */
+    TINYLOG_FORMAT_ERROR = 2, /**< Formatter failed; no record submitted. */
+    TINYLOG_OUTPUT_ERROR = 3, /**< Synchronous sink missing or failed. */
+    TINYLOG_QUEUE_FULL = 4,   /**< New record rejected, queue unchanged. */
+    TINYLOG_NOT_STARTED = 5   /**< FreeRTOS startup has not succeeded. */
 } tinylog_status_t;
 
-/* Global snapshot, not a per-task result. Queued modes report enqueue status. */
+/** Global snapshot, initially TINYLOG_OK. Queued modes report enqueue status.
+ * Filtered calls and subsequent delivery do not change this value. */
 tinylog_status_t tinylog_last_status(void);
 
 #if TINYLOG_ENABLE_ASYNC
-/* Single-context use only. Send up to budget records in FIFO order via the
- * current output. Return records consumed, including failed writes. */
+/** Send up to budget records in FIFO order using the current output.
+ * Returns records consumed, including failures. Zero budget does no work.
+ * Single-context use only. The budget limits records, not execution time. */
 size_t tinylog_process(size_t budget);
 #endif
 
 #if TINYLOG_ENABLE_FREERTOS
-/* Configure callbacks first, then call before starting the scheduler.
- * Returns 1 on success, 0 on failure. Task context only; no ISR API. */
+/** Call after registering callbacks, before starting the scheduler.
+ * Returns 1 on success or if already started, 0 on failure. No ISR API. */
 int tinylog_freertos_start(void);
 #endif
 
 #if TINYLOG_ENABLE_ASYNC || TINYLOG_ENABLE_FREERTOS
-/* Queue occupancy excludes any record already taken by the output task. */
+/** Queued records, excluding any already taken by the output task. */
 size_t tinylog_pending(void);
-/* Cumulative counts of rejected new records and failed sends, respectively. */
+/** New records rejected due to queue saturation, modulo 2^32. */
 uint32_t tinylog_dropped(void);
+/** Failed sends, including short writes, modulo 2^32. */
 uint32_t tinylog_output_errors(void);
 #endif
 
-/* Register an uptime clock before logging. NULL restores the zero timestamp. */
+/** Milliseconds since startup, modulo 2^32. Must be safe for all producers. */
 typedef uint32_t (*tinylog_clock_t)(void);
+/** Register before logging. NULL restores the zero timestamp. */
 void tinylog_set_clock(tinylog_clock_t clock_ms);
 
-/* Called by LOG_* with the caller's source location. */
+/** Unfiltered printf-style write with source location. Prefer LOG_* below. */
 void tinylog_write_at(tinylog_level_t level, const char *file, unsigned long line,
                       const char *format, ...);
 
-/* Legacy unfiltered output without a timestamp or source location. */
+/** Unfiltered printf-style write without a timestamp or source location. */
 void tinylog_write(tinylog_level_t level, const char *format, ...);
 
-/* module_label includes the brackets; the compiler joins the literals. */
+/** Unfiltered write. Pass a bracketed module label (e.g. "[ADC]") or NULL. */
 void tinylog_write_module_at(tinylog_level_t level, const char *module_label,
                              const char *file, unsigned long line, const char *format, ...);
 
@@ -169,6 +183,9 @@ void tinylog_write_module_at(tinylog_level_t level, const char *module_label,
     tinylog_write_at(level, __FILE__, __LINE__, __VA_ARGS__)
 #endif
 
+/** LOG_DEBUG, LOG_INFO, LOG_WARN and LOG_ERROR accept printf arguments.
+ * Filtered calls do not evaluate arguments. The library appends a newline.
+ * Do not call from interrupts or from inside clock/output callbacks. */
 #if TINYLOG_LEVEL_ENABLED(TINYLOG_FILTER_DEBUG)
 #define LOG_DEBUG(...) TINYLOG_WRITE(TINYLOG_LEVEL_DEBUG, __VA_ARGS__)
 #else

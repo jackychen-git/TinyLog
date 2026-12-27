@@ -1,0 +1,30 @@
+name: C99 build and tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        compiler: [gcc, clang]
+        async: ['OFF', 'ON']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure
+        env:
+          CC: ${{ matrix.compiler }}
+          CFLAGS: -Wall -Wextra -Werror -pedantic
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_STANDARD=99 -DCMAKE_C_EXTENSIONS=OFF
+          -DTINYLOG_BUILD_TESTS=ON -DTINYLOG_BUILD_EXAMPLES=ON
+          -DTINYLOG_ENABLE_ASYNC=${{ matrix.async }}
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure
+      - name: Run examples
+        run: |
+          ./build/tinylog_basic
+          ./build/tinylog_modules

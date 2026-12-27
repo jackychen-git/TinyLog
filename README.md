@@ -1,4 +1,6 @@
-# TinyLog
+# TinyLog 1.0.0
+
+[English](README.en.md) · [API 手册与兼容策略](docs/API.md) · [版本记录](CHANGELOG.md) · [性能报告](bench/README.md)
 
 TinyLog 是一个面向嵌入式开发的轻量级 C99 日志库。用统一的日志宏替代散落的 `printf` 调用，可按模块和等级在编译时过滤日志。日志默认写入标准输出（`stdout`），也可以通过回调发送到串口等设备。每条日志带毫秒时间戳、等级、调用处的文件名和行号，自动追加换行。默认同步模式和裸机异步模式不依赖第三方库；可选的多任务模式使用 FreeRTOS。
 
@@ -6,14 +8,14 @@ TinyLog 是一个面向嵌入式开发的轻量级 C99 日志库。用统一的�
 
 在项目根目录编译并运行示例。使用支持 C99 的编译器，例如 GCC 或 Clang（使用 Clang 时将命令中的 `gcc` 改为 `clang`）。
 
-**Windows（PowerShell）**
+### Windows（PowerShell）
 
 ```powershell
 gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude src/tinylog.c examples/basic/main.c -o demo.exe
 if ($LASTEXITCODE -eq 0) { .\demo.exe }
 ```
 
-**Linux / macOS**
+### Linux / macOS
 
 ```sh
 cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude src/tinylog.c examples/basic/main.c -o demo && ./demo
@@ -29,6 +31,30 @@ cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude src/tinylog.c examples/bas
 ```
 
 `main.c:19` 是调用 `LOG_DEBUG` 的位置。四个宏通过 `__FILE__` 和 `__LINE__` 自动获取调用点，输出时去掉目录，兼容 `/` 和 `\` 两种路径分隔符。修改源码后，行号会随调用位置变化。
+
+## 使用 CMake
+
+需要 CMake 3.16+ 和 C99 编译器。默认只构建静态库，不下载依赖。下例同时构建 PC 示例和八项单元测试：
+
+```sh
+cmake -S . -B build/host -DTINYLOG_BUILD_EXAMPLES=ON -DTINYLOG_BUILD_TESTS=ON
+cmake --build build/host --config Release
+cd build/host
+ctest -C Release --output-on-failure
+```
+
+在构建目录运行 `tinylog_basic` 或 `tinylog_modules`。使用 Visual Studio 等多配置生成器时，在 `Release/` 下查找可执行文件。若使用 Windows 的 LLVM MinGW，可在配置时增加 `-G Ninja -DCMAKE_C_COMPILER=clang`。测试目标各自编译固定配置，包含同步、颜色、边界、等级与模块过滤、单槽和多槽队列，不需要 FreeRTOS。
+
+把仓库放在项目的 `third_party/TinyLog`，在已有目标 `firmware` 的工程中使用：
+
+```cmake
+set(TINYLOG_ENABLE_ASYNC ON)
+set(TINYLOG_QUEUE_DEPTH 8)
+add_subdirectory(third_party/TinyLog)
+target_link_libraries(firmware PRIVATE TinyLog::tinylog)
+```
+
+CMake 会向使用者传递头文件路径和公共配置。开关在 CMake 用 `ON/OFF`，直接编译 C 时用 `1/0`。启用 FreeRTOS 时，先提供已配置好头文件、移植层和内核的 `freertos_kernel` 目标，再启用 `TINYLOG_ENABLE_FREERTOS`，不要同时启用裸机异步。此时示例目标为 `tinylog_freertos`。
 
 ## 集成到现有项目
 
@@ -295,7 +321,9 @@ if ($LASTEXITCODE -eq 0) { .\demo.exe }
 
 [查看测试环境、复现命令和结果](bench/README.md)。主机耗时、模拟串口和未链接目标文件数据均不等同于实板测量。
 
-## v0.9.0 的限制
+## 兼容性与限制
+
+1.x 承诺公开 C 接口的源码兼容性，不承诺跨工具链或跨配置的二进制兼容。v0.9.0 工程可以保留原调用和配置，替换配套的头文件与源文件后完整重编译。详见 [API 手册](docs/API.md)。
 
 - 即使禁用标准输出，仍需要 C99 的 `snprintf` 和 `vsnprintf`。输出回调、时钟和最近一次写入状态为全局共享。
 - 等级阈值在编译时确定，不支持运行时切换。
@@ -314,7 +342,7 @@ if ($LASTEXITCODE -eq 0) { .\demo.exe }
 | v0.7.0 | FreeRTOS 多任务支持 | 已实现 |
 | v0.8.0 | 日志模块分类过滤 | 已实现 |
 | v0.9.0 | 性能测试、资源占用分析 | 已实现 |
-| v1.0.0 | 稳定 API、完整文档及示例 | 计划中 |
+| v1.0.0 | 稳定 API、双语文档、CMake 与回归测试 | 已实现 |
 
 ## 许可证
 
