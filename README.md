@@ -1,6 +1,6 @@
 # TinyLog
 
-TinyLog 是一个面向嵌入式开发的轻量级 C99 日志库。用统一的日志宏替代散落的 `printf` 调用，可在编译时过滤低等级日志。保留的日志输出到标准输出（`stdout`），带毫秒时间戳、等级、调用处的文件名和行号，自动追加换行。不依赖第三方库。
+TinyLog 是一个面向嵌入式开发的轻量级 C99 日志库。用统一的日志宏替代散落的 `printf` 调用，可在编译时过滤低等级日志。日志默认写入标准输出（`stdout`），也可以通过回调发送到串口等设备。每条日志带毫秒时间戳、等级、调用处的文件名和行号，自动追加换行。不依赖第三方库。
 
 ## 快速开始
 
@@ -47,6 +47,68 @@ void report_adc(int adc_value)
 ```
 
 四个宏分别是 `LOG_DEBUG`、`LOG_INFO`、`LOG_WARN` 和 `LOG_ERROR`。格式串遵循 `printf` 规则，参数类型要和格式说明符匹配。日志会自动追加换行；通常不用在格式串末尾再写 `\n`。外部文本请用 `LOG_INFO("%s", text)` 输出，不要直接把它作为格式串。
+
+## 自定义同步输出
+
+原有 `LOG_*` 调用不变。下面的 PC 示例把一条日志发到 `stderr`，然后切回默认的 `stdout`：
+
+```c
+#include "tinylog.h"
+#include <stdio.h>
+
+static size_t stream_output(const char *data, size_t length, void *context)
+{
+    FILE *stream = context;
+    return fwrite(data, 1, length, stream);
+}
+
+int main(void)
+{
+    tinylog_set_output(stream_output, stderr);
+    LOG_WARN("Sent to stderr");
+    tinylog_set_output(NULL, NULL);
+    LOG_INFO("Back to stdout");
+    return 0;
+}
+```
+
+每条未被过滤且格式化成功的日志只调用一次输出函数。`length` 是字节数，包含末尾的 `\n`，不包含结尾的 `\0`。回调应按长度写入，返回实际写入的字节数。库不会重试短写，也不会在失败后转发到其他设备。
+
+`context` 由调用方管理，注册期间必须有效。`data` 指向栈内缓冲区，只在回调期间有效。不要直接把该指针交给异步 DMA，也不要在回调中再调用日志宏。
+
+### STM32F4 HAL 串口
+
+1. 在 STM32CubeF4 工程中启用 HAL UART，配置 8 位数据串口。把 [tinylog_uart.c](examples/stm32f4/tinylog_uart.c) 和 `src/tinylog.c` 加入工程，添加 `include/` 头文件路径。
+2. 在工程预处理器定义中设置 `TINYLOG_USE_STM32F4_HAL=1`。没有标准输出设备时，再设置 `TINYLOG_ENABLE_STDOUT=0`，无需重定向 `stdout`。
+3. 在 UART 初始化后注册输出。下面的 `uart` 应指向工程中已初始化、持续有效的串口句柄：
+
+```c
+#include "stm32f4xx_hal.h"
+#include "tinylog.h"
+
+void tinylog_uart_init(UART_HandleTypeDef *uart);
+
+void start_logging(UART_HandleTypeDef *uart)
+{
+    tinylog_uart_init(uart);
+    LOG_INFO("UART ready");
+}
+```
+
+示例使用 `HAL_GetTick` 和阻塞式 `HAL_UART_Transmit`，超时为 100 ms。请根据波特率和最大日志长度调整超时。超时前可能已经发出部分字节。示例不负责配置时钟、GPIO 或 UART；PC 模拟测试不能替代实板验证。
+
+### 缓冲区与错误处理
+
+从 v0.5.0 起，默认输出和自定义输出都使用固定大小的栈缓冲区。编译 `src/tinylog.c` 时可设置 `TINYLOG_BUFFER_SIZE`（默认 256，最小 64）。前缀、ANSI 序列、正文、换行和结尾的 `\0` 共用这块空间。默认最多发送 255 字节，含换行。超长日志按字节截断，保留换行，可能截断多字节字符。
+
+调用 `tinylog_last_status()` 可查询最近一次未被过滤的写入结果。初始值为 `TINYLOG_OK`，被过滤的日志不改变结果。
+
+| 结果 | 含义 |
+| --- | --- |
+| `TINYLOG_OK` | 输出函数接受了整条日志 |
+| `TINYLOG_TRUNCATED` | 日志超长，已发送截断后的内容 |
+| `TINYLOG_FORMAT_ERROR` | 格式化失败，没有调用输出函数 |
+| `TINYLOG_OUTPUT_ERROR` | 返回字节数与请求不符，或禁用标准输出后未注册回调；优先于截断状态 |
 
 ## 接入毫秒时钟
 
@@ -109,9 +171,9 @@ if ($LASTEXITCODE -eq 0) { .\demo.exe }
 
 仅等级标签（含方括号）着色，标签后立即重置样式。时间戳、文件位置和正文不着色。可同时设置 `TINYLOG_MIN_LEVEL` 过滤日志。输出到文件或不支持 ANSI 的串口工具时，请保留默认设置，避免写入转义字符。
 
-## v0.4.0 的限制
+## v0.5.0 的限制
 
-- 依赖 C 标准库的 `stdio`。裸机工程需要自行配置 `stdout` 重定向；这一版没有随附芯片或串口适配器。
+- 即使禁用标准输出，仍需要 C99 的 `snprintf` 和 `vsnprintf`。输出回调、时钟和最近一次写入状态为全局共享。
 - 等级阈值在编译时确定，不支持运行时切换。
 - 输出是同步的，底层 I/O 可能阻塞；不保证并发日志逐行完整，也不适合在中断或硬实时路径中调用。
 
@@ -123,7 +185,7 @@ if ($LASTEXITCODE -eq 0) { .\demo.exe }
 | v0.2.0 | 编译期日志等级过滤 | 已实现 |
 | v0.3.0 | 文件名、行号、毫秒时间戳 | 已实现 |
 | v0.4.0 | ANSI 彩色日志 | 已实现 |
-| v0.5.0 | 自定义输出接口、多平台适配 | 计划中 |
+| v0.5.0 | 自定义同步输出、PC 和 STM32F4 HAL 串口示例 | 已实现 |
 | v0.6.0 | 环形缓冲区、异步输出 | 计划中 |
 | v0.7.0 | FreeRTOS 多任务支持 | 计划中 |
 | v0.8.0 | 日志模块分类过滤 | 计划中 |

@@ -1,6 +1,7 @@
 #ifndef TINYLOG_H
 #define TINYLOG_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef enum {
@@ -33,6 +34,41 @@ typedef enum {
 #if (TINYLOG_ENABLE_COLOR) != 0 && (TINYLOG_ENABLE_COLOR) != 1
 #error "TINYLOG_ENABLE_COLOR must be 0 or 1"
 #endif
+
+/* Stack buffer per call, including the trailing newline and NUL. */
+#ifndef TINYLOG_BUFFER_SIZE
+#define TINYLOG_BUFFER_SIZE 256
+#endif
+
+#if TINYLOG_BUFFER_SIZE < 64
+#error "TINYLOG_BUFFER_SIZE must be at least 64 to fit the colored level label"
+#endif
+
+/* Disable the fallback on targets without a stdout device. */
+#ifndef TINYLOG_ENABLE_STDOUT
+#define TINYLOG_ENABLE_STDOUT 1
+#endif
+
+#if (TINYLOG_ENABLE_STDOUT) != 0 && (TINYLOG_ENABLE_STDOUT) != 1
+#error "TINYLOG_ENABLE_STDOUT must be 0 or 1"
+#endif
+
+/* Consume data synchronously and return bytes written. Length includes the
+ * newline, not the trailing NUL. The buffer expires when the callback returns. */
+typedef size_t (*tinylog_output_t)(const char *data, size_t length, void *context);
+
+/* Caller owns context. NULL output restores the configured default. */
+void tinylog_set_output(tinylog_output_t output, void *context);
+
+typedef enum {
+    TINYLOG_OK = 0,
+    TINYLOG_TRUNCATED,
+    TINYLOG_FORMAT_ERROR,
+    TINYLOG_OUTPUT_ERROR
+} tinylog_status_t;
+
+/* Status of the last non-filtered call. A short write takes precedence. */
+tinylog_status_t tinylog_last_status(void);
 
 /* Register an uptime clock before logging. NULL restores the zero timestamp. */
 typedef uint32_t (*tinylog_clock_t)(void);
