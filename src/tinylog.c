@@ -3,6 +3,19 @@
 #include <stdarg.h>
 #include <stdio.h>
 
+#if TINYLOG_ENABLE_FREERTOS
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+
+#if configSUPPORT_STATIC_ALLOCATION != 1
+#error "TinyLog requires configSUPPORT_STATIC_ALLOCATION=1"
+#endif
+#if (TINYLOG_TASK_STACK_DEPTH) < 1
+#error "TINYLOG_TASK_STACK_DEPTH must be positive"
+#endif
+#endif
+
 static tinylog_clock_t uptime_ms;
 static tinylog_output_t output_fn;
 static void *output_context;
@@ -14,9 +27,27 @@ void tinylog_set_output(tinylog_output_t output, void *context)
     output_context = output != NULL ? context : NULL;
 }
 
+static void tinylog_set_status(tinylog_status_t status)
+{
+#if TINYLOG_ENABLE_FREERTOS
+    taskENTER_CRITICAL();
+#endif
+    last_status = status;
+#if TINYLOG_ENABLE_FREERTOS
+    taskEXIT_CRITICAL();
+#endif
+}
+
 tinylog_status_t tinylog_last_status(void)
 {
+#if TINYLOG_ENABLE_FREERTOS
+    taskENTER_CRITICAL();
+    tinylog_status_t status = last_status;
+    taskEXIT_CRITICAL();
+    return status;
+#else
     return last_status;
+#endif
 }
 
 static size_t tinylog_send(const char *data, size_t length)
@@ -31,18 +62,65 @@ static size_t tinylog_send(const char *data, size_t length)
 #endif
 }
 
-#if TINYLOG_ENABLE_ASYNC
+#if TINYLOG_ENABLE_ASYNC || TINYLOG_ENABLE_FREERTOS
 typedef struct {
     char data[TINYLOG_BUFFER_SIZE];
     size_t length;
 } tinylog_record_t;
 
+static uint32_t dropped;
+static uint32_t output_errors;
+
+#if TINYLOG_ENABLE_FREERTOS
+static QueueHandle_t log_queue;
+static StaticQueue_t queue_control;
+static uint8_t queue_storage[(TINYLOG_QUEUE_DEPTH) * sizeof(tinylog_record_t)];
+static StaticTask_t task_control;
+static StackType_t task_stack[TINYLOG_TASK_STACK_DEPTH];
+
+static void tinylog_output_task(void *context)
+{
+    QueueHandle_t queue = context;
+    tinylog_record_t record;
+
+    for (;;) {
+        if (xQueueReceive(queue, &record, portMAX_DELAY) == pdPASS &&
+            tinylog_send(record.data, record.length) != record.length) {
+            taskENTER_CRITICAL();
+            ++output_errors;
+            taskEXIT_CRITICAL();
+        }
+    }
+}
+
+int tinylog_freertos_start(void)
+{
+    if (log_queue != NULL) {
+        return 1;
+    }
+    if ((UBaseType_t)(TINYLOG_TASK_PRIORITY) >= configMAX_PRIORITIES) {
+        return 0;
+    }
+    QueueHandle_t queue = xQueueCreateStatic(TINYLOG_QUEUE_DEPTH, sizeof(tinylog_record_t),
+                                             queue_storage, &queue_control);
+    if (queue == NULL ||
+        xTaskCreateStatic(tinylog_output_task, "TinyLog", TINYLOG_TASK_STACK_DEPTH,
+                          queue, TINYLOG_TASK_PRIORITY, task_stack, &task_control) == NULL) {
+        return 0;
+    }
+    log_queue = queue;
+    return 1;
+}
+
+size_t tinylog_pending(void)
+{
+    return log_queue != NULL ? uxQueueMessagesWaiting(log_queue) : 0;
+}
+#else
 static tinylog_record_t queue[TINYLOG_QUEUE_DEPTH];
 static size_t read_index;
 static size_t write_index;
 static size_t pending;
-static uint32_t dropped;
-static uint32_t output_errors;
 
 size_t tinylog_process(size_t budget)
 {
@@ -65,15 +143,28 @@ size_t tinylog_pending(void)
 {
     return pending;
 }
+#endif
+
+static uint32_t tinylog_counter(const uint32_t *counter)
+{
+#if TINYLOG_ENABLE_FREERTOS
+    taskENTER_CRITICAL();
+    uint32_t value = *counter;
+    taskEXIT_CRITICAL();
+    return value;
+#else
+    return *counter;
+#endif
+}
 
 uint32_t tinylog_dropped(void)
 {
-    return dropped;
+    return tinylog_counter(&dropped);
 }
 
 uint32_t tinylog_output_errors(void)
 {
-    return output_errors;
+    return tinylog_counter(&output_errors);
 }
 #endif
 
@@ -114,7 +205,14 @@ static const char *tinylog_level_label(tinylog_level_t level)
 static tinylog_status_t tinylog_vwrite(tinylog_level_t level, const char *file,
                                        unsigned long line, const char *format, va_list args)
 {
-#if TINYLOG_ENABLE_ASYNC
+#if TINYLOG_ENABLE_FREERTOS
+    if (log_queue == NULL) {
+        return TINYLOG_NOT_STARTED;
+    }
+    /* Each producer owns its record until the kernel copies it by value. */
+    tinylog_record_t item = {0};
+    char *record = item.data;
+#elif TINYLOG_ENABLE_ASYNC
     if (pending == (TINYLOG_QUEUE_DEPTH)) {
         ++dropped;
         return TINYLOG_QUEUE_FULL;
@@ -156,7 +254,16 @@ static tinylog_status_t tinylog_vwrite(tinylog_level_t level, const char *file,
     }
     record[used++] = '\n';
     record[used] = '\0';
-#if TINYLOG_ENABLE_ASYNC
+#if TINYLOG_ENABLE_FREERTOS
+    item.length = used;
+    if (xQueueSend(log_queue, &item, 0) != pdPASS) {
+        taskENTER_CRITICAL();
+        ++dropped;
+        taskEXIT_CRITICAL();
+        return TINYLOG_QUEUE_FULL;
+    }
+    return status;
+#elif TINYLOG_ENABLE_ASYNC
     queue[write_index].length = used;
     write_index = (write_index + 1) % (TINYLOG_QUEUE_DEPTH);
     ++pending;
@@ -172,7 +279,7 @@ void tinylog_write_at(tinylog_level_t level, const char *file, unsigned long lin
     va_list args;
 
     va_start(args, format);
-    last_status = tinylog_vwrite(level, file, line, format, args);
+    tinylog_set_status(tinylog_vwrite(level, file, line, format, args));
     va_end(args);
 }
 
@@ -181,6 +288,6 @@ void tinylog_write(tinylog_level_t level, const char *format, ...)
     va_list args;
 
     va_start(args, format);
-    last_status = tinylog_vwrite(level, NULL, 0, format, args);
+    tinylog_set_status(tinylog_vwrite(level, NULL, 0, format, args));
     va_end(args);
 }

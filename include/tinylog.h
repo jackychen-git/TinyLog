@@ -44,7 +44,28 @@ typedef enum {
 #error "TINYLOG_ENABLE_ASYNC must be 0 or 1"
 #endif
 
-#if TINYLOG_ENABLE_ASYNC
+#ifndef TINYLOG_ENABLE_FREERTOS
+#define TINYLOG_ENABLE_FREERTOS 0
+#endif
+
+#if (TINYLOG_ENABLE_FREERTOS) != 0 && (TINYLOG_ENABLE_FREERTOS) != 1
+#error "TINYLOG_ENABLE_FREERTOS must be 0 or 1"
+#endif
+
+#if TINYLOG_ENABLE_FREERTOS && TINYLOG_ENABLE_ASYNC
+#error "Choose either the FreeRTOS task or the bare-metal async queue"
+#endif
+
+#if TINYLOG_ENABLE_FREERTOS
+#ifndef TINYLOG_TASK_STACK_DEPTH
+#define TINYLOG_TASK_STACK_DEPTH 512
+#endif
+#ifndef TINYLOG_TASK_PRIORITY
+#define TINYLOG_TASK_PRIORITY 1
+#endif
+#endif
+
+#if TINYLOG_ENABLE_ASYNC || TINYLOG_ENABLE_FREERTOS
 #ifndef TINYLOG_QUEUE_DEPTH
 #define TINYLOG_QUEUE_DEPTH 8
 #endif
@@ -84,16 +105,27 @@ typedef enum {
     TINYLOG_TRUNCATED,
     TINYLOG_FORMAT_ERROR,
     TINYLOG_OUTPUT_ERROR,
-    TINYLOG_QUEUE_FULL
+    TINYLOG_QUEUE_FULL,
+    TINYLOG_NOT_STARTED
 } tinylog_status_t;
 
-/* Last non-filtered write (enqueue result in async mode). */
+/* Global snapshot, not a per-task result. Queued modes report enqueue status. */
 tinylog_status_t tinylog_last_status(void);
 
 #if TINYLOG_ENABLE_ASYNC
 /* Single-context use only. Send up to budget records in FIFO order via the
  * current output. Return records consumed, including failed writes. */
 size_t tinylog_process(size_t budget);
+#endif
+
+#if TINYLOG_ENABLE_FREERTOS
+/* Configure callbacks first, then call before starting the scheduler.
+ * Returns 1 on success, 0 on failure. Task context only; no ISR API. */
+int tinylog_freertos_start(void);
+#endif
+
+#if TINYLOG_ENABLE_ASYNC || TINYLOG_ENABLE_FREERTOS
+/* Queue occupancy excludes any record already taken by the output task. */
 size_t tinylog_pending(void);
 /* Cumulative counts of rejected new records and failed sends, respectively. */
 uint32_t tinylog_dropped(void);
