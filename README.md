@@ -89,7 +89,27 @@ if ($LASTEXITCODE -eq 0) { .\demo.exe }
 
 低于阈值的日志宏在预处理时展开为 `((void)0)`；不会格式化、不会输出，也不会求值参数。不要在日志参数中执行业务需要的操作（例如自增或读取传感器）。被过滤的日志不会读取时钟。过滤只对四个日志宏生效，直接调用 `tinylog_write` 或 `tinylog_write_at` 会绕过过滤。
 
-## v0.3.0 的限制
+## ANSI 彩色日志
+
+默认使用纯文本（`TINYLOG_ENABLE_COLOR=0`），输出与 v0.3.0 一致。若终端支持 ANSI 转义序列，在编译 `src/tinylog.c` 时添加 `-DTINYLOG_ENABLE_COLOR=1`，不需要修改日志调用。仅在 `main.c` 中定义该宏不会改变库的输出。
+
+例如在 PowerShell 中运行彩色示例：
+
+```powershell
+gcc -std=c99 -Wall -Wextra -Werror -pedantic -DTINYLOG_ENABLE_COLOR=1 -Iinclude src/tinylog.c examples/basic/main.c -o demo.exe
+if ($LASTEXITCODE -eq 0) { .\demo.exe }
+```
+
+| 等级 | 颜色 | ANSI 前景色代码 |
+| --- | --- | --- |
+| DEBUG | 青色 | 36 |
+| INFO | 绿色 | 32 |
+| WARN | 黄色 | 33 |
+| ERROR | 红色 | 31 |
+
+仅等级标签（含方括号）着色，标签后立即重置样式。时间戳、文件位置和正文不着色。可同时设置 `TINYLOG_MIN_LEVEL` 过滤日志。输出到文件或不支持 ANSI 的串口工具时，请保留默认设置，避免写入转义字符。
+
+## v0.4.0 的限制
 
 - 依赖 C 标准库的 `stdio`。裸机工程需要自行配置 `stdout` 重定向；这一版没有随附芯片或串口适配器。
 - 等级阈值在编译时确定，不支持运行时切换。
@@ -102,7 +122,7 @@ if ($LASTEXITCODE -eq 0) { .\demo.exe }
 | v0.1.0 | 四级日志、格式化输出、PC 示例 | 已实现 |
 | v0.2.0 | 编译期日志等级过滤 | 已实现 |
 | v0.3.0 | 文件名、行号、毫秒时间戳 | 已实现 |
-| v0.4.0 | ANSI 彩色日志 | 计划中 |
+| v0.4.0 | ANSI 彩色日志 | 已实现 |
 | v0.5.0 | 自定义输出接口、多平台适配 | 计划中 |
 | v0.6.0 | 环形缓冲区、异步输出 | 计划中 |
 | v0.7.0 | FreeRTOS 多任务支持 | 计划中 |

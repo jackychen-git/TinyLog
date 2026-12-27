@@ -22,14 +22,20 @@ static const char *tinylog_basename(const char *path)
     return name;
 }
 
-static const char *tinylog_level_name(tinylog_level_t level)
+#if TINYLOG_ENABLE_COLOR
+#define TINYLOG_LABEL(color, text) "\x1b[" color "m" text "\x1b[0m"
+#else
+#define TINYLOG_LABEL(color, text) text
+#endif
+
+static const char *tinylog_level_label(tinylog_level_t level)
 {
     switch (level) {
-    case TINYLOG_LEVEL_DEBUG: return "DEBUG";
-    case TINYLOG_LEVEL_INFO:  return "INFO ";
-    case TINYLOG_LEVEL_WARN:  return "WARN ";
-    case TINYLOG_LEVEL_ERROR: return "ERROR";
-    default:                 return "UNKWN";
+    case TINYLOG_LEVEL_DEBUG: return TINYLOG_LABEL("36", "[DEBUG]");
+    case TINYLOG_LEVEL_INFO:  return TINYLOG_LABEL("32", "[INFO ]");
+    case TINYLOG_LEVEL_WARN:  return TINYLOG_LABEL("33", "[WARN ]");
+    case TINYLOG_LEVEL_ERROR: return TINYLOG_LABEL("31", "[ERROR]");
+    default:                 return "[UNKWN]";
     }
 }
 
@@ -38,10 +44,10 @@ static void tinylog_vwrite(tinylog_level_t level, const char *file,
 {
     if (file != NULL) {
         uint32_t now = uptime_ms != NULL ? uptime_ms() : 0;
-        printf("[%08lu][%s][%s:%lu] ", (unsigned long)now,
-               tinylog_level_name(level), tinylog_basename(file), line);
+        printf("[%08lu]%s[%s:%lu] ", (unsigned long)now,
+               tinylog_level_label(level), tinylog_basename(file), line);
     } else {
-        printf("[%s] ", tinylog_level_name(level));
+        printf("%s ", tinylog_level_label(level));
     }
     vprintf(format, args);
     putchar('\n');

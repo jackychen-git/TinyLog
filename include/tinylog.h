@@ -25,6 +25,15 @@ typedef enum {
 #error "TINYLOG_MIN_LEVEL must be one of TINYLOG_FILTER_DEBUG, TINYLOG_FILTER_INFO, TINYLOG_FILTER_WARN, TINYLOG_FILTER_ERROR"
 #endif
 
+/* Set to 1 when compiling tinylog.c for an ANSI-capable terminal. */
+#ifndef TINYLOG_ENABLE_COLOR
+#define TINYLOG_ENABLE_COLOR 0
+#endif
+
+#if (TINYLOG_ENABLE_COLOR) != 0 && (TINYLOG_ENABLE_COLOR) != 1
+#error "TINYLOG_ENABLE_COLOR must be 0 or 1"
+#endif
+
 /* Register an uptime clock before logging. NULL restores the zero timestamp. */
 typedef uint32_t (*tinylog_clock_t)(void);
 void tinylog_set_clock(tinylog_clock_t clock_ms);
