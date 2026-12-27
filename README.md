@@ -1,6 +1,6 @@
 # TinyLog
 
-TinyLog 是一个面向嵌入式开发的轻量级 C99 日志库。用统一的日志宏替代散落的 `printf` 调用，可在编译时过滤低等级日志。日志默认写入标准输出（`stdout`），也可以通过回调发送到串口等设备。每条日志带毫秒时间戳、等级、调用处的文件名和行号，自动追加换行。默认同步模式和裸机异步模式不依赖第三方库；可选的多任务模式使用 FreeRTOS。
+TinyLog 是一个面向嵌入式开发的轻量级 C99 日志库。用统一的日志宏替代散落的 `printf` 调用，可按模块和等级在编译时过滤日志。日志默认写入标准输出（`stdout`），也可以通过回调发送到串口等设备。每条日志带毫秒时间戳、等级、调用处的文件名和行号，自动追加换行。默认同步模式和裸机异步模式不依赖第三方库；可选的多任务模式使用 FreeRTOS。
 
 ## 快速开始
 
@@ -229,7 +229,45 @@ gcc -std=c99 -Wall -Wextra -Werror -pedantic -DTINYLOG_MIN_LEVEL=TINYLOG_FILTER_
 if ($LASTEXITCODE -eq 0) { .\demo.exe }
 ```
 
-低于阈值的日志宏在预处理时展开为 `((void)0)`；不会格式化、不会输出，也不会求值参数。不要在日志参数中执行业务需要的操作（例如自增或读取传感器）。被过滤的日志不会读取时钟。过滤只对四个日志宏生效，直接调用 `tinylog_write` 或 `tinylog_write_at` 会绕过过滤。
+低于阈值的日志宏在预处理时展开为 `((void)0)`；不会格式化、不会输出，也不会求值参数。不要在日志参数中执行业务需要的操作（例如自增或读取传感器）。被过滤的日志不会读取时钟。过滤只对四个日志宏生效；直接调用 `tinylog_write`、`tinylog_write_at` 或 `tinylog_write_module_at` 会绕过过滤。
+
+## 模块分类过滤
+
+只想看 I2C 调试信息，又不想错过 ADC 异常？在对应的 `.c` 文件中，**首次直接或间接包含 `tinylog.h` 之前**设置模块名和最低等级，原有 `LOG_*` 调用不变：
+
+```c
+/* adc.c */
+#define TINYLOG_MODULE "ADC"
+#define TINYLOG_MODULE_MIN_LEVEL TINYLOG_FILTER_WARN
+#include "tinylog.h"
+```
+
+```c
+/* i2c.c */
+#define TINYLOG_MODULE "I2C"
+#define TINYLOG_MODULE_MIN_LEVEL TINYLOG_FILTER_DEBUG
+#include "tinylog.h"
+```
+
+- `TINYLOG_MODULE` 是不带方括号的字符串字面量。只设置名称时继承全局等级，不设置名称时保持原输出格式。
+- `TINYLOG_MODULE_MIN_LEVEL` 可以使用上表中的四个等级，也可以设为 `TINYLOG_FILTER_OFF` 彻底关闭该模块（包括 ERROR）。实际阈值取全局和模块中较严格的一个。例如全局设为 WARN 后，I2C 的 DEBUG 也会被移除。
+- 过滤在预处理时完成，不求值参数、不读取时钟、不占用队列，也不计入队满丢弃。设置按编译单元生效；多个文件属于同一模块时，可共用一个模块配置头文件。模块标签占用同一条日志的缓冲空间。
+
+在项目根目录运行[多文件示例](examples/modules/main.c)：
+
+```powershell
+gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude src/tinylog.c examples/modules/main.c examples/modules/adc.c examples/modules/i2c.c -o demo.exe
+if ($LASTEXITCODE -eq 0) { .\demo.exe }
+```
+
+默认全局等级下，主程序不带标签，ADC 的 DEBUG 被过滤，I2C 的 DEBUG 仍然可见：
+
+```text
+[00000000][INFO ][main.c:8] System started
+[00000000][ERROR][ADC][adc.c:8] Conversion timeout
+[00000000][DEBUG][I2C][i2c.c:7] Probe address 0x48
+[00000000][WARN ][I2C][i2c.c:8] Retrying transfer
+```
 
 ## ANSI 彩色日志
 
@@ -251,7 +289,7 @@ if ($LASTEXITCODE -eq 0) { .\demo.exe }
 
 仅等级标签（含方括号）着色，标签后立即重置样式。时间戳、文件位置和正文不着色。可同时设置 `TINYLOG_MIN_LEVEL` 过滤日志。输出到文件或不支持 ANSI 的串口工具时，请保留默认设置，避免写入转义字符。
 
-## v0.7.0 的限制
+## v0.8.0 的限制
 
 - 即使禁用标准输出，仍需要 C99 的 `snprintf` 和 `vsnprintf`。输出回调、时钟和最近一次写入状态为全局共享。
 - 等级阈值在编译时确定，不支持运行时切换。
@@ -268,7 +306,7 @@ if ($LASTEXITCODE -eq 0) { .\demo.exe }
 | v0.5.0 | 自定义同步输出、PC 和 STM32F4 HAL 串口示例 | 已实现 |
 | v0.6.0 | 环形缓冲区、异步输出 | 已实现 |
 | v0.7.0 | FreeRTOS 多任务支持 | 已实现 |
-| v0.8.0 | 日志模块分类过滤 | 计划中 |
+| v0.8.0 | 日志模块分类过滤 | 已实现 |
 | v0.9.0 | 性能测试、资源占用分析 | 计划中 |
 | v1.0.0 | 稳定 API、完整文档及示例 | 计划中 |
 

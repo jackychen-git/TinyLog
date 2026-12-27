@@ -17,6 +17,7 @@ typedef enum {
 #define TINYLOG_FILTER_INFO  2
 #define TINYLOG_FILTER_WARN  3
 #define TINYLOG_FILTER_ERROR 4
+#define TINYLOG_FILTER_OFF   5 /* Module-only: suppress even ERROR. */
 
 #ifndef TINYLOG_MIN_LEVEL
 #define TINYLOG_MIN_LEVEL TINYLOG_FILTER_DEBUG
@@ -25,6 +26,19 @@ typedef enum {
 #if (TINYLOG_MIN_LEVEL) < TINYLOG_FILTER_DEBUG || (TINYLOG_MIN_LEVEL) > TINYLOG_FILTER_ERROR
 #error "TINYLOG_MIN_LEVEL must be one of TINYLOG_FILTER_DEBUG, TINYLOG_FILTER_INFO, TINYLOG_FILTER_WARN, TINYLOG_FILTER_ERROR"
 #endif
+
+/* Define these per translation unit before the first include of tinylog.h.
+ * A module can tighten, but never relax, the global build threshold. */
+#ifndef TINYLOG_MODULE_MIN_LEVEL
+#define TINYLOG_MODULE_MIN_LEVEL TINYLOG_MIN_LEVEL
+#endif
+
+#if (TINYLOG_MODULE_MIN_LEVEL) < TINYLOG_FILTER_DEBUG || (TINYLOG_MODULE_MIN_LEVEL) > TINYLOG_FILTER_OFF
+#error "TINYLOG_MODULE_MIN_LEVEL must be a TINYLOG_FILTER_* value from DEBUG through OFF"
+#endif
+
+#define TINYLOG_LEVEL_ENABLED(threshold) \
+    ((threshold) >= (TINYLOG_MIN_LEVEL) && (threshold) >= (TINYLOG_MODULE_MIN_LEVEL))
 
 /* Set to 1 when compiling tinylog.c for an ANSI-capable terminal. */
 #ifndef TINYLOG_ENABLE_COLOR
@@ -143,28 +157,40 @@ void tinylog_write_at(tinylog_level_t level, const char *file, unsigned long lin
 /* Legacy unfiltered output without a timestamp or source location. */
 void tinylog_write(tinylog_level_t level, const char *format, ...);
 
-#if (TINYLOG_MIN_LEVEL) <= TINYLOG_FILTER_DEBUG
-#define LOG_DEBUG(...) \
-    tinylog_write_at(TINYLOG_LEVEL_DEBUG, __FILE__, __LINE__, __VA_ARGS__)
+/* module_label includes the brackets; the compiler joins the literals. */
+void tinylog_write_module_at(tinylog_level_t level, const char *module_label,
+                             const char *file, unsigned long line, const char *format, ...);
+
+#ifdef TINYLOG_MODULE
+#define TINYLOG_WRITE(level, ...) \
+    tinylog_write_module_at(level, "[" TINYLOG_MODULE "]", __FILE__, __LINE__, __VA_ARGS__)
+#else
+#define TINYLOG_WRITE(level, ...) \
+    tinylog_write_at(level, __FILE__, __LINE__, __VA_ARGS__)
+#endif
+
+#if TINYLOG_LEVEL_ENABLED(TINYLOG_FILTER_DEBUG)
+#define LOG_DEBUG(...) TINYLOG_WRITE(TINYLOG_LEVEL_DEBUG, __VA_ARGS__)
 #else
 #define LOG_DEBUG(...) ((void)0)
 #endif
 
-#if (TINYLOG_MIN_LEVEL) <= TINYLOG_FILTER_INFO
-#define LOG_INFO(...) \
-    tinylog_write_at(TINYLOG_LEVEL_INFO, __FILE__, __LINE__, __VA_ARGS__)
+#if TINYLOG_LEVEL_ENABLED(TINYLOG_FILTER_INFO)
+#define LOG_INFO(...) TINYLOG_WRITE(TINYLOG_LEVEL_INFO, __VA_ARGS__)
 #else
 #define LOG_INFO(...) ((void)0)
 #endif
 
-#if (TINYLOG_MIN_LEVEL) <= TINYLOG_FILTER_WARN
-#define LOG_WARN(...) \
-    tinylog_write_at(TINYLOG_LEVEL_WARN, __FILE__, __LINE__, __VA_ARGS__)
+#if TINYLOG_LEVEL_ENABLED(TINYLOG_FILTER_WARN)
+#define LOG_WARN(...) TINYLOG_WRITE(TINYLOG_LEVEL_WARN, __VA_ARGS__)
 #else
 #define LOG_WARN(...) ((void)0)
 #endif
 
-#define LOG_ERROR(...) \
-    tinylog_write_at(TINYLOG_LEVEL_ERROR, __FILE__, __LINE__, __VA_ARGS__)
+#if TINYLOG_LEVEL_ENABLED(TINYLOG_FILTER_ERROR)
+#define LOG_ERROR(...) TINYLOG_WRITE(TINYLOG_LEVEL_ERROR, __VA_ARGS__)
+#else
+#define LOG_ERROR(...) ((void)0)
+#endif
 
 #endif

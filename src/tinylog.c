@@ -202,8 +202,9 @@ static const char *tinylog_level_label(tinylog_level_t level)
     }
 }
 
-static tinylog_status_t tinylog_vwrite(tinylog_level_t level, const char *file,
-                                       unsigned long line, const char *format, va_list args)
+static tinylog_status_t tinylog_vwrite(tinylog_level_t level, const char *module_label,
+                                       const char *file, unsigned long line,
+                                       const char *format, va_list args)
 {
 #if TINYLOG_ENABLE_FREERTOS
     if (log_queue == NULL) {
@@ -229,8 +230,8 @@ static tinylog_status_t tinylog_vwrite(tinylog_level_t level, const char *file,
 
     if (file != NULL) {
         uint32_t now = uptime_ms != NULL ? uptime_ms() : 0;
-        count = snprintf(record, capacity, "[%08lu]%s[%s:%lu] ", (unsigned long)now,
-                         tinylog_level_label(level), tinylog_basename(file), line);
+        count = snprintf(record, capacity, "[%08lu]%s%s[%s:%lu] ", (unsigned long)now,
+                         tinylog_level_label(level), module_label, tinylog_basename(file), line);
     } else {
         count = snprintf(record, capacity, "%s ", tinylog_level_label(level));
     }
@@ -279,7 +280,18 @@ void tinylog_write_at(tinylog_level_t level, const char *file, unsigned long lin
     va_list args;
 
     va_start(args, format);
-    tinylog_set_status(tinylog_vwrite(level, file, line, format, args));
+    tinylog_set_status(tinylog_vwrite(level, "", file, line, format, args));
+    va_end(args);
+}
+
+void tinylog_write_module_at(tinylog_level_t level, const char *module_label,
+                             const char *file, unsigned long line, const char *format, ...)
+{
+    va_list args;
+
+    va_start(args, format);
+    tinylog_set_status(tinylog_vwrite(level, module_label != NULL ? module_label : "",
+                                      file, line, format, args));
     va_end(args);
 }
 
@@ -288,6 +300,6 @@ void tinylog_write(tinylog_level_t level, const char *format, ...)
     va_list args;
 
     va_start(args, format);
-    tinylog_set_status(tinylog_vwrite(level, NULL, 0, format, args));
+    tinylog_set_status(tinylog_vwrite(level, "", NULL, 0, format, args));
     va_end(args);
 }
