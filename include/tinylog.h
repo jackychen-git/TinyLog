@@ -1,6 +1,8 @@
 #ifndef TINYLOG_H
 #define TINYLOG_H
 
+#include <stdint.h>
+
 typedef enum {
     TINYLOG_LEVEL_DEBUG = 0,
     TINYLOG_LEVEL_INFO,
@@ -23,27 +25,39 @@ typedef enum {
 #error "TINYLOG_MIN_LEVEL must be one of TINYLOG_FILTER_DEBUG, TINYLOG_FILTER_INFO, TINYLOG_FILTER_WARN, TINYLOG_FILTER_ERROR"
 #endif
 
-/* Unfiltered write to stdout using printf-style formatting; not thread-safe. */
+/* Register an uptime clock before logging. NULL restores the zero timestamp. */
+typedef uint32_t (*tinylog_clock_t)(void);
+void tinylog_set_clock(tinylog_clock_t clock_ms);
+
+/* Called by LOG_* with the caller's source location. */
+void tinylog_write_at(tinylog_level_t level, const char *file, unsigned long line,
+                      const char *format, ...);
+
+/* Legacy unfiltered output without a timestamp or source location. */
 void tinylog_write(tinylog_level_t level, const char *format, ...);
 
 #if (TINYLOG_MIN_LEVEL) <= TINYLOG_FILTER_DEBUG
-#define LOG_DEBUG(...) tinylog_write(TINYLOG_LEVEL_DEBUG, __VA_ARGS__)
+#define LOG_DEBUG(...) \
+    tinylog_write_at(TINYLOG_LEVEL_DEBUG, __FILE__, __LINE__, __VA_ARGS__)
 #else
 #define LOG_DEBUG(...) ((void)0)
 #endif
 
 #if (TINYLOG_MIN_LEVEL) <= TINYLOG_FILTER_INFO
-#define LOG_INFO(...) tinylog_write(TINYLOG_LEVEL_INFO, __VA_ARGS__)
+#define LOG_INFO(...) \
+    tinylog_write_at(TINYLOG_LEVEL_INFO, __FILE__, __LINE__, __VA_ARGS__)
 #else
 #define LOG_INFO(...) ((void)0)
 #endif
 
 #if (TINYLOG_MIN_LEVEL) <= TINYLOG_FILTER_WARN
-#define LOG_WARN(...) tinylog_write(TINYLOG_LEVEL_WARN, __VA_ARGS__)
+#define LOG_WARN(...) \
+    tinylog_write_at(TINYLOG_LEVEL_WARN, __FILE__, __LINE__, __VA_ARGS__)
 #else
 #define LOG_WARN(...) ((void)0)
 #endif
 
-#define LOG_ERROR(...) tinylog_write(TINYLOG_LEVEL_ERROR, __VA_ARGS__)
+#define LOG_ERROR(...) \
+    tinylog_write_at(TINYLOG_LEVEL_ERROR, __FILE__, __LINE__, __VA_ARGS__)
 
 #endif
