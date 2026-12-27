@@ -24,5 +24,14 @@ int main(void)
     tick_ms = 2000;
     LOG_ERROR("Sensor read failed");
 
+#if TINYLOG_ENABLE_ASYNC
+    /* In firmware, call tinylog_process once per main-loop iteration. */
+    while (tinylog_pending() != 0) {
+        tinylog_process(2);
+    }
+    if (tinylog_dropped() != 0 || tinylog_output_errors() != 0) {
+        return 1;
+    }
+#endif
     return 0;
 }

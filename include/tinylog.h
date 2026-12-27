@@ -35,7 +35,26 @@ typedef enum {
 #error "TINYLOG_ENABLE_COLOR must be 0 or 1"
 #endif
 
-/* Stack buffer per call, including the trailing newline and NUL. */
+/* Set these consistently across the library and application. */
+#ifndef TINYLOG_ENABLE_ASYNC
+#define TINYLOG_ENABLE_ASYNC 0
+#endif
+
+#if (TINYLOG_ENABLE_ASYNC) != 0 && (TINYLOG_ENABLE_ASYNC) != 1
+#error "TINYLOG_ENABLE_ASYNC must be 0 or 1"
+#endif
+
+#if TINYLOG_ENABLE_ASYNC
+#ifndef TINYLOG_QUEUE_DEPTH
+#define TINYLOG_QUEUE_DEPTH 8
+#endif
+
+#if TINYLOG_QUEUE_DEPTH < 1
+#error "TINYLOG_QUEUE_DEPTH must be at least 1"
+#endif
+#endif
+
+/* Bytes per record, including the trailing newline and NUL. */
 #ifndef TINYLOG_BUFFER_SIZE
 #define TINYLOG_BUFFER_SIZE 256
 #endif
@@ -64,11 +83,22 @@ typedef enum {
     TINYLOG_OK = 0,
     TINYLOG_TRUNCATED,
     TINYLOG_FORMAT_ERROR,
-    TINYLOG_OUTPUT_ERROR
+    TINYLOG_OUTPUT_ERROR,
+    TINYLOG_QUEUE_FULL
 } tinylog_status_t;
 
-/* Status of the last non-filtered call. A short write takes precedence. */
+/* Last non-filtered write (enqueue result in async mode). */
 tinylog_status_t tinylog_last_status(void);
+
+#if TINYLOG_ENABLE_ASYNC
+/* Single-context use only. Send up to budget records in FIFO order via the
+ * current output. Return records consumed, including failed writes. */
+size_t tinylog_process(size_t budget);
+size_t tinylog_pending(void);
+/* Cumulative counts of rejected new records and failed sends, respectively. */
+uint32_t tinylog_dropped(void);
+uint32_t tinylog_output_errors(void);
+#endif
 
 /* Register an uptime clock before logging. NULL restores the zero timestamp. */
 typedef uint32_t (*tinylog_clock_t)(void);

@@ -31,6 +31,52 @@ static size_t tinylog_send(const char *data, size_t length)
 #endif
 }
 
+#if TINYLOG_ENABLE_ASYNC
+typedef struct {
+    char data[TINYLOG_BUFFER_SIZE];
+    size_t length;
+} tinylog_record_t;
+
+static tinylog_record_t queue[TINYLOG_QUEUE_DEPTH];
+static size_t read_index;
+static size_t write_index;
+static size_t pending;
+static uint32_t dropped;
+static uint32_t output_errors;
+
+size_t tinylog_process(size_t budget)
+{
+    size_t processed = 0;
+
+    while (processed < budget && pending != 0) {
+        const tinylog_record_t *record = &queue[read_index];
+        if (tinylog_send(record->data, record->length) != record->length) {
+            /* A partial write cannot be retried safely as a complete line. */
+            ++output_errors;
+        }
+        read_index = (read_index + 1) % (TINYLOG_QUEUE_DEPTH);
+        --pending;
+        ++processed;
+    }
+    return processed;
+}
+
+size_t tinylog_pending(void)
+{
+    return pending;
+}
+
+uint32_t tinylog_dropped(void)
+{
+    return dropped;
+}
+
+uint32_t tinylog_output_errors(void)
+{
+    return output_errors;
+}
+#endif
+
 void tinylog_set_clock(tinylog_clock_t clock_ms)
 {
     uptime_ms = clock_ms;
@@ -68,8 +114,17 @@ static const char *tinylog_level_label(tinylog_level_t level)
 static tinylog_status_t tinylog_vwrite(tinylog_level_t level, const char *file,
                                        unsigned long line, const char *format, va_list args)
 {
+#if TINYLOG_ENABLE_ASYNC
+    if (pending == (TINYLOG_QUEUE_DEPTH)) {
+        ++dropped;
+        return TINYLOG_QUEUE_FULL;
+    }
+    /* Format into the free slot; publish it only after formatting succeeds. */
+    char *record = queue[write_index].data;
+#else
     char record[TINYLOG_BUFFER_SIZE];
-    const size_t capacity = sizeof(record) - 1; /* Reserve a byte for newline. */
+#endif
+    const size_t capacity = (TINYLOG_BUFFER_SIZE) - 1; /* Reserve the newline. */
     size_t used;
     int count;
     tinylog_status_t status = TINYLOG_OK;
@@ -101,7 +156,14 @@ static tinylog_status_t tinylog_vwrite(tinylog_level_t level, const char *file,
     }
     record[used++] = '\n';
     record[used] = '\0';
+#if TINYLOG_ENABLE_ASYNC
+    queue[write_index].length = used;
+    write_index = (write_index + 1) % (TINYLOG_QUEUE_DEPTH);
+    ++pending;
+    return status;
+#else
     return tinylog_send(record, used) == used ? status : TINYLOG_OUTPUT_ERROR;
+#endif
 }
 
 void tinylog_write_at(tinylog_level_t level, const char *file, unsigned long line,
