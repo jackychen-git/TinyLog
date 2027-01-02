@@ -7,13 +7,24 @@ A small, predictable C99 logging library for POSIX / embedded Linux: predictable
 Inspired by [pymumu/tinylog](https://github.com/pymumu/tinylog); the 2.x line is a
 clean API rewrite (the old 1.x implementation is kept at tag `v1.0.0`).
 
-> Status: `2.0.0-dev` (M1). Synchronous file sink and size-based rotation are
-> available; async queue, compression and multi-sink are on the [roadmap](#roadmap).
+> Status: `2.0.0-dev` (M2). Sync file sink, size-based rotation, bounded async
+> queue with backpressure policies, runtime statistics and fork safety are
+> available; multi-sink and compression are on the [roadmap](#roadmap).
 
-## Features (M1)
+## Features (M2)
 
 - C99 + POSIX (`pthread`, `open/write`, `fsync`), no third-party dependencies.
-- Thread-safe synchronous file sink: `O_APPEND` writes, `tl_flush()` calls `fsync`.
+- Thread-safe sync or async file sink: `O_APPEND` writes, `tl_flush()` calls `fsync`.
+- Bounded async queue (`queue_bytes` memory budget, single consumer thread):
+  - `TL_QUEUE_BLOCK`: wait for space, optionally bounded by `block_timeout_ms`;
+  - `TL_QUEUE_DROP`: drop the new record when the queue is full;
+  - `TL_QUEUE_OVERWRITE`: drop the oldest queued records to make room;
+  - a record larger than `queue_bytes` itself is dropped whole in every mode.
+- `tl_get_stats()`: written records/bytes, dropped, errors, flushes, queue usage
+  and high-water mark.
+- Fork safe: a forked child does not reuse the parent's worker; it discards its
+  copy of the queued records (the parent's worker still writes them) and switches
+  the logger to synchronous writes, with no duplicates and no deadlock.
 - Creates parent directories automatically; configurable file mode (default `0640`).
 - Size-based rotation: archives are `app.log.1` (newest) ... `app.log.N` (oldest);
   `max_files` controls retention, `0` keeps all archives.
@@ -24,7 +35,7 @@ clean API rewrite (the old 1.x implementation is kept at tag `v1.0.0`).
   `[YYYY-MM-DD HH:MM:SS.mmm][LEVEL][file.c:line func] message`.
 - CMake install/export (`find_package(TinyLog)`, `TinyLog::tinylog`) and a
   pkg-config file.
-- Four unit tests, an example, and CI (gcc/clang + ASan/UBSan + TSan).
+- Seven unit tests, an example, and CI (gcc/clang + ASan/UBSan + TSan).
 
 ## Quick start
 
@@ -38,6 +49,9 @@ int main(void)
     cfg.max_size = 64 * 1024;  /* rotate above 64 KiB */
     cfg.max_files = 3;         /* keep app.log.1 .. app.log.3 */
     cfg.level = TL_INFO;
+    cfg.queue_bytes = 64 * 1024; /* optional 64 KiB bounded async queue; 0 = sync */
+    cfg.queue_mode = TL_QUEUE_BLOCK;
+    cfg.block_timeout_ms = 100;   /* full queue waits up to 100 ms, then drops */
 
     tl_logger *log = NULL;
     if (tl_open(&log, &cfg) != 0)
@@ -79,6 +93,7 @@ cc -std=c99 -Iinclude examples/basic/main.c src/tlog.c -lpthread -o demo && ./de
 | `tl_set_level()` / `tl_get_level()` | Change/query the minimum level (thread-safe) |
 | `tl_enabled(log, level)` | Whether a level would be written |
 | `tl_level_name(level)` | Level name string |
+| `tl_get_stats(log, &stats)` | Written/dropped/error/flush counters plus queue usage and high-water mark |
 
 See the comments in [`include/tinylog/tlog.h`](include/tinylog/tlog.h) for the
 full field and return-value semantics.
@@ -106,8 +121,18 @@ target_link_libraries(app PRIVATE TinyLog::tinylog)
 
 ## Design notes
 
-- Records are formatted on the calling thread and serialized under a mutex, so
-  concurrent lines never interleave.
+- Synchronous mode (`queue_bytes == 0`): records are formatted and written under
+  the file lock, so concurrent lines never interleave.
+- Asynchronous mode (`queue_bytes > 0`): formatting still happens on the calling
+  thread; the record is copied into a bounded queue and a single worker writes
+  batches of up to 64 records / 64 KiB (one batch may be in flight beyond the
+  queue budget). Full-queue behavior follows `queue_mode`; dropped records are
+  counted in `stats.dropped` and the enqueue call returns `-EAGAIN`. `tl_flush()`
+  waits until the queue is drained and then calls `fsync`; `tl_close()` drains
+  and joins the worker.
+- Fork: `pthread_atfork` freezes and reinitializes each logger's locks. On first
+  use in a child process the logger discards its inherited queue copy and
+  switches to synchronous writes; `tl_close()` never joins a missing worker.
 - Rotation closes the active file, renames archives, then reopens a fresh file.
 - A single record larger than `max_size` is written whole; rotation happens when
   the next record arrives.
@@ -119,9 +144,10 @@ rationale and the comparison with pymumu/tinylog.
 
 ## Roadmap
 
-- **M1 (current)**: repository skeleton, public header, sync file sink, size-based
+- **M1**: repository skeleton, public header, sync file sink, size-based
   rotation, unit tests and CI.
-- **M2**: bounded async queue, backpressure/drop policies, statistics, fork safety.
+- **M2 (current)**: bounded async queue, backpressure/drop/overwrite policies,
+  statistics, fork safety, and concurrency/queue/fork tests.
 - **M3**: multiple sinks, optional built-in compression, explicit multi-process
   semantics, benchmark report.
 - **M4**: 1.x `tlog_*` compatibility shim, documentation polish, v2.0.0 release.

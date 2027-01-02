@@ -1,5 +1,30 @@
 # TinyLog 更新记录 / Changelog
 
+## v2.0.0-dev — M2（开发中）
+
+### 新增
+
+- 有界异步队列：`tl_config` 新增 `queue_bytes`（0 = 保持同步写入，默认）、
+  `queue_mode`（`TL_QUEUE_BLOCK` / `TL_QUEUE_DROP` / `TL_QUEUE_OVERWRITE`）与
+  `block_timeout_ms`。单消费者 worker 成批写入，队列预算严格按字节限制；
+  单条记录本身超过 `queue_bytes` 时整条丢弃并返回 `-EAGAIN`，不截断。
+- `tl_get_stats()` 与 `tl_stats`：`written`、`bytes_written`、`dropped`、`errors`、
+  `flushes`、`queued_bytes`、`queued_records`、`queue_bytes`、`queue_high_water`。
+- `tl_flush()` 在异步模式下等待队列排空并完成 worker 当前批次后再 `fsync`；
+  `tl_close()` 排空后退出 worker。
+- fork 安全：`pthread_atfork` 冻结并重建 logger 锁；子进程首次使用 logger 时丢弃
+  继承的队列副本并切换为同步写入（父进程 worker 继续写完自己的队列），无重复行、无死锁。
+- 新增 3 个测试：`test_async`（异步基本/统计/超大记录/多线程）、
+  `test_queue`（基于 FIFO 的 DROP / BLOCK 超时 / OVERWRITE 确定性溢出测试）、
+  `test_fork`（异步 + 同步 logger 的 fork 写入）。
+
+### 变更
+
+- 同步模式下写入错误与 flush 也会计入统计。
+- 异步模式下 `tl_log` 的返回值：成功入队 0；被丢弃 `-EAGAIN`；logger 正在关闭 `-ECANCELED`。
+
+---
+
 ## v2.0.0-dev — M1（开发中）
 
 按 [docs/design-proposal.md](docs/design-proposal.md) 的改进设计重写。2.x 与 1.x API 不兼容；
@@ -22,8 +47,7 @@
 
 ### 计划
 
-- M2：有界异步队列、背压策略、统计；M3：多 sink / 可选压缩 / 多进程语义；
-  M4：1.x 兼容 shim 与 v2.0.0 正式版。
+- M3：多 sink / 可选压缩 / 多进程语义；M4：1.x 兼容 shim 与 v2.0.0 正式版。
 
 ---
 

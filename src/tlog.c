@@ -20,6 +20,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#define TL_BATCH_RECORDS 64
+#define TL_BATCH_BYTES (64u * 1024u)
+
+typedef struct tl_node {
+    struct tl_node *next;
+    size_t len;
+    unsigned char data[];
+} tl_node;
+
 struct tl_logger {
     int fd;
     char *path;
@@ -28,8 +37,42 @@ struct tl_logger {
     unsigned file_perm;
     tl_level level;
     size_t file_size;
-    pthread_mutex_t lock;
+
+    size_t queue_bytes;
+    unsigned queue_mode;
+    unsigned block_timeout_ms;
+
+    /* Protects file accesses and rotation. */
+    pthread_mutex_t file_lock;
+
+    /* Protects level, queue, worker state and statistics. */
+    pthread_mutex_t queue_lock;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+    pthread_cond_t idle;
+    tl_node *head;
+    tl_node *tail;
+    size_t queued_bytes;
+    size_t queued_records;
+    size_t queue_high_water;
+    pthread_t worker;
+    int worker_started;
+    int worker_busy;
+    int closing;
+    int child_reset;
+    int sync_after_fork;
+    uint64_t written;
+    uint64_t bytes_written;
+    uint64_t dropped;
+    uint64_t errors;
+    uint64_t flushes;
+
+    struct tl_logger *registry_next;
 };
+
+static pthread_mutex_t g_registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static tl_logger *g_registry = NULL;
+static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
 
 static const char *const level_names[TL_LEVEL_COUNT] = {
     "DEBUG", "INFO", "WARN", "ERROR", "FATAL"
@@ -312,6 +355,7 @@ static int rotate_locked(tl_logger *log)
     return reopen_rc;
 }
 
+/* Caller holds file_lock. */
 static int write_locked(tl_logger *log, const char *buf, size_t len)
 {
     if (log->fd < 0) return -EBADF;
@@ -326,12 +370,316 @@ static int write_locked(tl_logger *log, const char *buf, size_t len)
     return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Registry and fork handling                                                */
+/* ------------------------------------------------------------------------- */
+
+static void fork_prepare(void)
+{
+    pthread_mutex_lock(&g_registry_lock);
+    for (tl_logger *log = g_registry; log != NULL; log = log->registry_next) {
+        pthread_mutex_lock(&log->file_lock);
+        pthread_mutex_lock(&log->queue_lock);
+    }
+}
+
+static void fork_parent(void)
+{
+    for (tl_logger *log = g_registry; log != NULL; log = log->registry_next) {
+        pthread_mutex_unlock(&log->queue_lock);
+        pthread_mutex_unlock(&log->file_lock);
+    }
+    pthread_mutex_unlock(&g_registry_lock);
+}
+
+static int init_cond_monotonic(pthread_cond_t *cond)
+{
+    pthread_condattr_t attr;
+    int rc = pthread_condattr_init(&attr);
+    if (rc != 0) return rc;
+    rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc == 0) rc = pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+    return rc;
+}
+
+static void fork_child(void)
+{
+    pthread_mutex_init(&g_registry_lock, NULL);
+    for (tl_logger *log = g_registry; log != NULL; log = log->registry_next) {
+        pthread_mutex_init(&log->file_lock, NULL);
+        pthread_mutex_init(&log->queue_lock, NULL);
+        pthread_cond_init(&log->not_empty, NULL);
+        (void)init_cond_monotonic(&log->not_full);
+        pthread_cond_init(&log->idle, NULL);
+        log->worker_started = 0;
+        log->worker_busy = 0;
+        /* The child has no worker thread: drain the backlog synchronously. */
+        if (log->queue_bytes > 0 && !log->sync_after_fork) {
+            log->child_reset = 1;
+        }
+    }
+}
+
+static void register_atfork_once(void)
+{
+    (void)pthread_atfork(fork_prepare, fork_parent, fork_child);
+}
+
+static void registry_add(tl_logger *log)
+{
+    pthread_once(&g_atfork_once, register_atfork_once);
+    pthread_mutex_lock(&g_registry_lock);
+    log->registry_next = g_registry;
+    g_registry = log;
+    pthread_mutex_unlock(&g_registry_lock);
+}
+
+static void registry_remove(tl_logger *log)
+{
+    pthread_mutex_lock(&g_registry_lock);
+    tl_logger **link = &g_registry;
+    while (*link != NULL && *link != log) {
+        link = &(*link)->registry_next;
+    }
+    if (*link == log) *link = log->registry_next;
+    pthread_mutex_unlock(&g_registry_lock);
+}
+
+/*
+ * In a forked child the async worker no longer exists. Queued records belong
+ * to the parent (its worker still writes them), so discard the child's copy
+ * and switch this logger to synchronous mode.
+ */
+static void drain_child_backlog(tl_logger *log)
+{
+    if (!log->child_reset) return;
+
+    pthread_mutex_lock(&log->queue_lock);
+    tl_node *list = log->head;
+    log->head = NULL;
+    log->tail = NULL;
+    log->queued_bytes = 0;
+    log->queued_records = 0;
+    log->worker_busy = 0;
+    log->closing = 0;
+    log->child_reset = 0;
+    log->sync_after_fork = 1;
+    pthread_mutex_unlock(&log->queue_lock);
+
+    while (list != NULL) {
+        tl_node *next = list->next;
+        free(list);
+        list = next;
+    }
+}
+
+static int logger_is_async(const tl_logger *log)
+{
+    return log->queue_bytes > 0 && !log->sync_after_fork;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Async queue                                                               */
+/* ------------------------------------------------------------------------- */
+
+static void add_wait_ms(struct timespec *ts, unsigned ms)
+{
+    ts->tv_sec += (time_t)(ms / 1000u);
+    ts->tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
+static int enqueue_record(tl_logger *log, const char *data, size_t len)
+{
+    if (len > log->queue_bytes) {
+        pthread_mutex_lock(&log->queue_lock);
+        ++log->dropped;
+        pthread_mutex_unlock(&log->queue_lock);
+        return -EAGAIN;
+    }
+
+    tl_node *node = (tl_node *)malloc(sizeof(*node) + len);
+    if (node == NULL) {
+        pthread_mutex_lock(&log->queue_lock);
+        ++log->dropped;
+        pthread_mutex_unlock(&log->queue_lock);
+        return -ENOMEM;
+    }
+    node->next = NULL;
+    node->len = len;
+    memcpy(node->data, data, len);
+
+    pthread_mutex_lock(&log->queue_lock);
+    if (log->closing) {
+        pthread_mutex_unlock(&log->queue_lock);
+        free(node);
+        return -ECANCELED;
+    }
+
+    if (log->queue_bytes - log->queued_bytes < len) {
+        if (log->queue_mode == TL_QUEUE_DROP) {
+            ++log->dropped;
+            pthread_mutex_unlock(&log->queue_lock);
+            free(node);
+            return -EAGAIN;
+        }
+        if (log->queue_mode == TL_QUEUE_OVERWRITE) {
+            while (log->head != NULL &&
+                   log->queue_bytes - log->queued_bytes < len) {
+                tl_node *old = log->head;
+                log->head = old->next;
+                if (log->head == NULL) log->tail = NULL;
+                log->queued_bytes -= old->len;
+                --log->queued_records;
+                ++log->dropped;
+                free(old);
+            }
+        } else { /* TL_QUEUE_BLOCK */
+            int timed_out = 0;
+            struct timespec deadline;
+            if (log->block_timeout_ms > 0) {
+                clock_gettime(CLOCK_MONOTONIC, &deadline);
+                add_wait_ms(&deadline, log->block_timeout_ms);
+            }
+            while (log->queue_bytes - log->queued_bytes < len &&
+                   !log->closing && !timed_out) {
+                if (log->block_timeout_ms == 0) {
+                    pthread_cond_wait(&log->not_full, &log->queue_lock);
+                } else if (pthread_cond_timedwait(&log->not_full,
+                                                  &log->queue_lock,
+                                                  &deadline) == ETIMEDOUT) {
+                    timed_out = 1;
+                }
+            }
+            if (log->closing) {
+                pthread_mutex_unlock(&log->queue_lock);
+                free(node);
+                return -ECANCELED;
+            }
+            if (timed_out && log->queue_bytes - log->queued_bytes < len) {
+                ++log->dropped;
+                pthread_mutex_unlock(&log->queue_lock);
+                free(node);
+                return -EAGAIN;
+            }
+        }
+    }
+
+    if (log->tail != NULL) {
+        log->tail->next = node;
+    } else {
+        log->head = node;
+    }
+    log->tail = node;
+    log->queued_bytes += len;
+    ++log->queued_records;
+    if (log->queued_bytes > log->queue_high_water) {
+        log->queue_high_water = log->queued_bytes;
+    }
+    pthread_cond_signal(&log->not_empty);
+    pthread_mutex_unlock(&log->queue_lock);
+    return 0;
+}
+
+static void *worker_main(void *arg)
+{
+    tl_logger *log = (tl_logger *)arg;
+
+    for (;;) {
+        pthread_mutex_lock(&log->queue_lock);
+        while (log->head == NULL && !log->closing) {
+            pthread_cond_wait(&log->not_empty, &log->queue_lock);
+        }
+        if (log->head == NULL && log->closing) {
+            pthread_mutex_unlock(&log->queue_lock);
+            break;
+        }
+
+        tl_node *batch_head = NULL;
+        tl_node *batch_tail = NULL;
+        size_t batch_count = 0;
+        size_t batch_bytes = 0;
+        while (log->head != NULL && batch_count < TL_BATCH_RECORDS &&
+               (batch_count == 0 ||
+                batch_bytes + log->head->len <= TL_BATCH_BYTES)) {
+            tl_node *node = log->head;
+            log->head = node->next;
+            if (log->head == NULL) log->tail = NULL;
+            log->queued_bytes -= node->len;
+            --log->queued_records;
+            node->next = NULL;
+            if (batch_tail != NULL) {
+                batch_tail->next = node;
+            } else {
+                batch_head = node;
+            }
+            batch_tail = node;
+            ++batch_count;
+            batch_bytes += node->len;
+        }
+        log->worker_busy = 1;
+        pthread_cond_broadcast(&log->not_full);
+        pthread_mutex_unlock(&log->queue_lock);
+
+        uint64_t w = 0;
+        uint64_t b = 0;
+        uint64_t e = 0;
+        pthread_mutex_lock(&log->file_lock);
+        while (batch_head != NULL) {
+            tl_node *next = batch_head->next;
+            int rc = write_locked(log, (const char *)batch_head->data, batch_head->len);
+            if (rc == 0) {
+                ++w;
+                b += batch_head->len;
+            } else {
+                ++e;
+            }
+            free(batch_head);
+            batch_head = next;
+        }
+        pthread_mutex_lock(&log->queue_lock);
+        log->written += w;
+        log->bytes_written += b;
+        log->errors += e;
+        log->worker_busy = 0;
+        if (log->head == NULL) {
+            pthread_cond_broadcast(&log->idle);
+        }
+        pthread_mutex_unlock(&log->queue_lock);
+        pthread_mutex_unlock(&log->file_lock);
+    }
+    return NULL;
+}
+
+/* Caller holds file_lock. */
+static void account_write_locked(tl_logger *log, int rc, size_t len)
+{
+    pthread_mutex_lock(&log->queue_lock);
+    if (rc == 0) {
+        ++log->written;
+        log->bytes_written += len;
+    } else {
+        ++log->errors;
+    }
+    pthread_mutex_unlock(&log->queue_lock);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Public API                                                                */
+/* ------------------------------------------------------------------------- */
+
 int tl_open(tl_logger **out, const tl_config *cfg)
 {
     if (out == NULL || cfg == NULL) return -EINVAL;
     *out = NULL;
     if (cfg->path == NULL || cfg->path[0] == '\0') return -EINVAL;
     if (!level_valid(cfg->level)) return -EINVAL;
+    if (cfg->queue_mode > (unsigned)TL_QUEUE_OVERWRITE) return -EINVAL;
+    if (cfg->file_perm > 0777) return -EINVAL;
 
     tl_logger *log = (tl_logger *)calloc(1, sizeof(*log));
     if (log == NULL) return -ENOMEM;
@@ -345,27 +693,76 @@ int tl_open(tl_logger **out, const tl_config *cfg)
     log->max_files = cfg->max_files;
     log->file_perm = (cfg->file_perm != 0) ? cfg->file_perm : 0640;
     log->level = cfg->level;
-    if (log->file_perm > 0777) {
-        free(log->path);
-        free(log);
-        return -EINVAL;
-    }
+    log->queue_bytes = cfg->queue_bytes;
+    log->queue_mode = cfg->queue_mode;
+    log->block_timeout_ms = cfg->block_timeout_ms;
 
-    int prc = pthread_mutex_init(&log->lock, NULL);
-    if (prc != 0) {
+    if (pthread_mutex_init(&log->file_lock, NULL) != 0) {
         free(log->path);
         free(log);
-        return -prc;
+        return -ENOMEM;
+    }
+    if (pthread_mutex_init(&log->queue_lock, NULL) != 0) {
+        pthread_mutex_destroy(&log->file_lock);
+        free(log->path);
+        free(log);
+        return -ENOMEM;
+    }
+    if (pthread_cond_init(&log->not_empty, NULL) != 0) {
+        pthread_mutex_destroy(&log->queue_lock);
+        pthread_mutex_destroy(&log->file_lock);
+        free(log->path);
+        free(log);
+        return -ENOMEM;
+    }
+    if (init_cond_monotonic(&log->not_full) != 0) {
+        pthread_cond_destroy(&log->not_empty);
+        pthread_mutex_destroy(&log->queue_lock);
+        pthread_mutex_destroy(&log->file_lock);
+        free(log->path);
+        free(log);
+        return -ENOMEM;
+    }
+    if (pthread_cond_init(&log->idle, NULL) != 0) {
+        pthread_cond_destroy(&log->not_full);
+        pthread_cond_destroy(&log->not_empty);
+        pthread_mutex_destroy(&log->queue_lock);
+        pthread_mutex_destroy(&log->file_lock);
+        free(log->path);
+        free(log);
+        return -ENOMEM;
     }
 
     int rc = ensure_parent_dirs(log->path);
     if (rc == 0) rc = reopen_file(log);
     if (rc != 0) {
-        pthread_mutex_destroy(&log->lock);
+        pthread_cond_destroy(&log->idle);
+        pthread_cond_destroy(&log->not_full);
+        pthread_cond_destroy(&log->not_empty);
+        pthread_mutex_destroy(&log->queue_lock);
+        pthread_mutex_destroy(&log->file_lock);
         free(log->path);
         free(log);
         return rc;
     }
+
+    if (log->queue_bytes > 0) {
+        int prc = pthread_create(&log->worker, NULL, worker_main, log);
+        if (prc != 0) {
+            close(log->fd);
+            pthread_cond_destroy(&log->idle);
+            pthread_cond_destroy(&log->not_full);
+            pthread_cond_destroy(&log->not_empty);
+            pthread_mutex_destroy(&log->queue_lock);
+            pthread_mutex_destroy(&log->file_lock);
+            free(log->path);
+            free(log);
+            return -prc;
+        }
+        log->worker_started = 1;
+    }
+
+    registry_add(log);
     *out = log;
     return 0;
 }
@@ -373,14 +770,46 @@ int tl_open(tl_logger **out, const tl_config *cfg)
 void tl_close(tl_logger *log)
 {
     if (log == NULL) return;
-    (void)tl_flush(log);
-    pthread_mutex_lock(&log->lock);
+    registry_remove(log);
+    drain_child_backlog(log);
+
+    pthread_mutex_lock(&log->queue_lock);
+    log->closing = 1;
+    pthread_cond_broadcast(&log->not_empty);
+    pthread_cond_broadcast(&log->not_full);
+    pthread_mutex_unlock(&log->queue_lock);
+
+    if (log->worker_started) {
+        (void)pthread_join(log->worker, NULL);
+        log->worker_started = 0;
+    }
+
+    tl_node *leftover = NULL;
+    pthread_mutex_lock(&log->queue_lock);
+    leftover = log->head;
+    log->head = NULL;
+    log->tail = NULL;
+    log->queued_bytes = 0;
+    log->queued_records = 0;
+    pthread_mutex_unlock(&log->queue_lock);
+    while (leftover != NULL) {
+        tl_node *next = leftover->next;
+        free(leftover);
+        leftover = next;
+    }
+
+    pthread_mutex_lock(&log->file_lock);
     if (log->fd >= 0) {
         close(log->fd);
         log->fd = -1;
     }
-    pthread_mutex_unlock(&log->lock);
-    pthread_mutex_destroy(&log->lock);
+    pthread_mutex_unlock(&log->file_lock);
+
+    pthread_cond_destroy(&log->idle);
+    pthread_cond_destroy(&log->not_full);
+    pthread_cond_destroy(&log->not_empty);
+    pthread_mutex_destroy(&log->queue_lock);
+    pthread_mutex_destroy(&log->file_lock);
     free(log->path);
     free(log);
 }
@@ -388,52 +817,88 @@ void tl_close(tl_logger *log)
 int tl_flush(tl_logger *log)
 {
     if (log == NULL) return -EINVAL;
-    pthread_mutex_lock(&log->lock);
-    int rc = 0;
-    if (log->fd >= 0) {
-        if (fsync(log->fd) != 0) rc = -errno;
-    } else {
-        rc = -EBADF;
+    drain_child_backlog(log);
+
+    if (logger_is_async(log)) {
+        pthread_mutex_lock(&log->queue_lock);
+        while (log->head != NULL || log->worker_busy) {
+            pthread_cond_wait(&log->idle, &log->queue_lock);
+        }
+        pthread_mutex_unlock(&log->queue_lock);
     }
-    pthread_mutex_unlock(&log->lock);
+
+    int rc = 0;
+    pthread_mutex_lock(&log->file_lock);
+    if (log->fd < 0) {
+        rc = -EBADF;
+    } else if (fsync(log->fd) != 0) {
+        rc = -errno;
+    }
+    pthread_mutex_lock(&log->queue_lock);
+    if (rc == 0) {
+        ++log->flushes;
+    } else {
+        ++log->errors;
+    }
+    pthread_mutex_unlock(&log->queue_lock);
+    pthread_mutex_unlock(&log->file_lock);
     return rc;
 }
 
 int tl_set_level(tl_logger *log, tl_level level)
 {
     if (log == NULL || !level_valid(level)) return -EINVAL;
-    pthread_mutex_lock(&log->lock);
+    pthread_mutex_lock(&log->queue_lock);
     log->level = level;
-    pthread_mutex_unlock(&log->lock);
+    pthread_mutex_unlock(&log->queue_lock);
     return 0;
 }
 
 tl_level tl_get_level(tl_logger *log)
 {
     if (log == NULL) return TL_INFO;
-    pthread_mutex_lock(&log->lock);
+    pthread_mutex_lock(&log->queue_lock);
     tl_level level = log->level;
-    pthread_mutex_unlock(&log->lock);
+    pthread_mutex_unlock(&log->queue_lock);
     return level;
 }
 
 int tl_enabled(tl_logger *log, tl_level level)
 {
     if (log == NULL || !level_valid(level)) return 0;
-    pthread_mutex_lock(&log->lock);
+    pthread_mutex_lock(&log->queue_lock);
     int enabled = (level >= log->level) ? 1 : 0;
-    pthread_mutex_unlock(&log->lock);
+    pthread_mutex_unlock(&log->queue_lock);
     return enabled;
+}
+
+int tl_get_stats(tl_logger *log, tl_stats *out)
+{
+    if (log == NULL || out == NULL) return -EINVAL;
+    drain_child_backlog(log);
+    pthread_mutex_lock(&log->queue_lock);
+    out->written = log->written;
+    out->bytes_written = log->bytes_written;
+    out->dropped = log->dropped;
+    out->errors = log->errors;
+    out->flushes = log->flushes;
+    out->queued_bytes = log->queued_bytes;
+    out->queued_records = log->queued_records;
+    out->queue_bytes = log->queue_bytes;
+    out->queue_high_water = log->queue_high_water;
+    pthread_mutex_unlock(&log->queue_lock);
+    return 0;
 }
 
 int tl_vlog(tl_logger *log, tl_level level, const char *file, int line,
             const char *func, const char *fmt, va_list ap)
 {
     if (log == NULL || fmt == NULL || !level_valid(level)) return -EINVAL;
+    drain_child_backlog(log);
 
-    pthread_mutex_lock(&log->lock);
+    pthread_mutex_lock(&log->queue_lock);
     int enabled = (level >= log->level) ? 1 : 0;
-    pthread_mutex_unlock(&log->lock);
+    pthread_mutex_unlock(&log->queue_lock);
     if (!enabled) return 0;
 
     char stack_buf[640];
@@ -444,9 +909,14 @@ int tl_vlog(tl_logger *log, tl_level level, const char *file, int line,
                           stack_buf, sizeof(stack_buf), &record, &len, &heap);
     if (rc != 0) return rc;
 
-    pthread_mutex_lock(&log->lock);
-    rc = write_locked(log, record, len);
-    pthread_mutex_unlock(&log->lock);
+    if (logger_is_async(log)) {
+        rc = enqueue_record(log, record, len);
+    } else {
+        pthread_mutex_lock(&log->file_lock);
+        rc = write_locked(log, record, len);
+        account_write_locked(log, rc, len);
+        pthread_mutex_unlock(&log->file_lock);
+    }
     if (heap) free(record);
     return rc;
 }

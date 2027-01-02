@@ -31,7 +31,7 @@ endif()
 
 if(TINYLOG_BUILD_TESTS)
     enable_testing()
-    foreach(name test_file test_filter test_rotate test_threads)
+    foreach(name test_file test_filter test_rotate test_threads test_async test_queue test_fork)
         add_executable(${name} tests/${name}.c)
         target_link_libraries(${name} PRIVATE TinyLog::tinylog)
         if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
