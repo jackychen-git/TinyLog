@@ -17,7 +17,7 @@ option(TINYLOG_BUILD_BENCH "Build TinyLog benchmarks" OFF)
 find_package(Threads REQUIRED)
 find_package(ZLIB)
 
-add_library(tinylog src/tlog.c)
+add_library(tinylog src/tlog.c src/tlog_compat.c)
 add_library(TinyLog::tinylog ALIAS tinylog)
 
 target_include_directories(tinylog PUBLIC
@@ -43,7 +43,7 @@ endif()
 
 if(TINYLOG_BUILD_TESTS)
     enable_testing()
-    foreach(name test_file test_filter test_rotate test_threads test_async test_queue test_fork test_sink test_compress test_multiproc)
+    foreach(name test_file test_filter test_rotate test_threads test_async test_queue test_fork test_sink test_compress test_multiproc test_compat)
         add_executable(${name} tests/${name}.c)
         target_link_libraries(${name} PRIVATE TinyLog::tinylog)
         if(ZLIB_FOUND)

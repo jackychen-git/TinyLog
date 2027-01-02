@@ -1,6 +1,35 @@
 # TinyLog 更新记录 / Changelog
 
-## v2.0.0-dev — M3（开发中）
+## v2.0.0 — M4（正式发布）
+
+### 新增
+
+- 1.x `tlog_*` 兼容 shim：新增兼容头 `include/tlog.h` 与 `src/tlog_compat.c`（已编入
+  `libtinylog`），支持 `tlog_init`/`tlog_exit`、`tlog_open`/`tlog_close`、
+  `tlog_ext`/`tlog_vext`、`tlog_printf`/`tlog_vprintf`、`tlog_write`/`tlog_write_log`、
+  级别与屏幕/文件/归档设置、流输出回调、root 全局输出回调、自定义格式化回调、
+  `tlog_localtime`、`tlog_stdout_with_color` 以及 C++ `Tlog`/`TlogOut` 流式宏。
+- 旧 1.x 标志映射：`TLOG_NONBLOCK`→队列丢弃，`TLOG_MULTI_WRITE`→共享文件，
+  `TLOG_SCREEN`/`TLOG_SCREEN_COLOR`→控制台/颜色，`TLOG_NOCOMPRESS`→不压缩，
+  未指定时在 zlib 可用时启用 gzip 归档。
+- 新增 `docs/compat-1x.md`（参数对照与差异说明）与 `tests/test_compat.c`
+  （级别过滤、原始/格式化写、流/全局回调、自定义格式化、重命名、默认 gzip 归档）。
+
+### 变更
+
+- `TL_VERSION_STRING` 从 `2.0.0-dev` 定为 `2.0.0`；项目进入正式发布状态。
+- README 中英文补齐兼容 shim 章节与差异说明；CMake 构建加入 `tlog_compat.c` 与第 11 个测试。
+
+### 已知差异
+
+- `TLOG_NOTICE` 记为 `INFO`；控制台输出走 stderr；`TLOG_SEGMENT`、
+  `TLOG_FORMAT_NO_PREFIX` 与 early printf 输出被忽略；归档权限参数被忽略。
+- `tlog_set_logfile`、`tlog_setlogscreen`、`tlog_logcount`、`tlog_set_permission`
+  通过 flush 并重新打开实现，不应与并发日志写入同时调用。
+
+---
+
+## v2.0.0 — M3
 
 ### 新增
 
@@ -25,7 +54,7 @@
 
 ---
 
-## v2.0.0-dev — M2（开发中）
+## v2.0.0 — M2
 
 ### 新增
 
@@ -50,7 +79,7 @@
 
 ---
 
-## v2.0.0-dev — M1（开发中）
+## v2.0.0 — M1
 
 按 [docs/design-proposal.md](docs/design-proposal.md) 的改进设计重写。2.x 与 1.x API 不兼容；
 1.x 旧实现保留在 tag `v1.0.0` 及更早的 tag 中（见文末历史记录）。
@@ -72,7 +101,7 @@
 
 ### 计划
 
-- M4：1.x 兼容 shim 与 v2.0.0 正式版。
+- 已全部完成，见 M4 正式发布。
 
 ---
 

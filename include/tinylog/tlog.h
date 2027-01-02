@@ -17,7 +17,7 @@ extern "C" {
 #define TL_VERSION_MAJOR 2
 #define TL_VERSION_MINOR 0
 #define TL_VERSION_PATCH 0
-#define TL_VERSION_STRING "2.0.0-dev"
+#define TL_VERSION_STRING "2.0.0"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define TL_PRINTF_LIKE(fmt_index, first_arg) \

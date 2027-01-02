@@ -6,10 +6,10 @@
 面向 POSIX / 嵌入式 Linux 的轻量 C99 日志库：内存预算可预测、无外部进程依赖、长日志不截断。
 灵感来自 [pymumu/tinylog](https://github.com/pymumu/tinylog)，2.0 系列为全新 API 重写（旧 1.x 实现见 tag `v1.0.0`）。
 
-> 当前状态：`2.0.0-dev`（M3）。同步/异步文件 sink、按大小轮转、有界队列与背压、统计、fork 安全、
-> 多 sink（控制台/回调）、可选 gzip 归档压缩、多进程文件和基准报告均已提供；兼容 shim 见[路线图](#路线图)。
+> 当前状态：`2.0.0`（M4 正式版）。同步/异步文件 sink、按大小轮转、有界队列与背压、统计、fork 安全、
+> 多 sink（控制台/回调）、可选 gzip 归档压缩、多进程文件、基准报告与 1.x `tlog_*` 兼容 shim 均已提供。
 
-## 特性（M3）
+## 特性（2.0.0）
 
 - C99 + POSIX（`pthread`、`open/write`、`fsync`），无强制第三方依赖；可选 zlib 通过 CMake 自动探测。
 - 线程安全的同步或异步文件 sink：`O_APPEND` 追加写，`tl_flush()` 执行 `fsync`。
@@ -38,8 +38,9 @@
 - 单条日志不截断：超过内部栈缓冲（640 字节）自动改用堆缓冲完整输出。
 - 运行时级别过滤（`tl_set_level`），`tl_enabled()` 供热点路径快速判断。
 - 行格式固定、易解析：`[YYYY-MM-DD HH:MM:SS.mmm][LEVEL][file.c:line func] message`。
+- 原生实例化 API（`tl_open`/`tl_log`/`tl_close`）与 1.x `tlog_*` 兼容 shim（`<tlog.h>`，详见 [docs/compat-1x.md](docs/compat-1x.md)）。
 - CMake 安装与导出：`find_package(TinyLog)` + `TinyLog::tinylog`，同时提供 pkg-config 文件。
-- 10 个单元测试、示例、基准程序与报告、CI（gcc/clang + ASan/UBSan + TSan）。
+- 11 个单元测试、示例、基准程序与报告、CI（gcc/clang + ASan/UBSan + TSan）。
 
 ## 快速开始
 
@@ -142,12 +143,28 @@ target_link_libraries(app PRIVATE TinyLog::tinylog)
 
 详细设计与对 pymumu/tinylog 的改进分析见 [docs/design-proposal.md](docs/design-proposal.md)。
 
+## 1.x 兼容 shim
+
+旧代码继续 `#include <tlog.h>` 并链接同一个 `libtinylog` 即可使用 1.x 的 `tlog_init`、
+`tlog_open`、`tlog_printf`、`tlog_info` 等接口（C 与 C++ 流式宏都可用）。核心映射：
+`TLOG_NONBLOCK`→丢弃策略、`TLOG_MULTI_WRITE`→共享文件、`TLOG_SCREEN*`→stderr 控制台、
+默认级别 `TLOG_INFO`、默认启用 gzip 归档（无 zlib 时自动退化）。
+
+主要差异（细节与新旧对照表见 [docs/compat-1x.md](docs/compat-1x.md)）：
+- `TLOG_NOTICE` 记录为 `INFO`；控制台输出到 stderr 而非 stdout；`TLOG_SEGMENT` 与
+  `TLOG_FORMAT_NO_PREFIX` 被忽略；`tlog_set_early_printf` 仅保存参数。
+- 输出回调（`tlog_reg_output_func` / `tlog_reg_log_output_func`）接管记录后不再写文件；
+  `tlog_reg_format_func` 仅在回调路径生效。
+- `tlog_set_logfile`、`tlog_setlogscreen`、`tlog_logcount`、`tlog_set_permission` 通过
+  flush 并重新打开底层 2.x logger 实现（不要在并发日志写入期间切换）；归档权限参数被忽略。
+- 新项目建议直接使用 2.x 原生 API，功能更完整。
+
 ## 路线图
 
 - **M1**：仓库骨架、公共头、同步文件 sink、大小轮转、单测与 CI。
 - **M2**：有界异步队列、背压/丢弃/覆盖策略、统计信息、fork 安全与并发/队列/fork 测试。
-- **M3（当前）**：多 sink（控制台/颜色/回调）、可选 zlib gzip 压缩归档、多进程文件语义、基准报告。
-- **M4**：1.x `tlog_*` 兼容 shim、中英文档完善、v2.0.0 发布。
+- **M3**：多 sink（控制台/颜色/回调）、可选 zlib gzip 压缩归档、多进程文件语义、基准报告。
+- **M4（已完成，v2.0.0）**：1.x `tlog_*` 兼容 shim、中英文档完善、版本号 2.0.0。
 
 ## 许可证
 

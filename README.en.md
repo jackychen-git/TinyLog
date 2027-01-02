@@ -7,12 +7,12 @@ A small, predictable C99 logging library for POSIX / embedded Linux: predictable
 Inspired by [pymumu/tinylog](https://github.com/pymumu/tinylog); the 2.x line is a
 clean API rewrite (the old 1.x implementation is kept at tag `v1.0.0`).
 
-> Status: `2.0.0-dev` (M3). Sync/async file sink, size-based rotation, bounded
-> queue with backpressure, statistics, fork safety, multi-sink (console/callback),
-> optional gzip archive compression, multi-process file modes and a benchmark
-> report are available; the compatibility shim is on the [roadmap](#roadmap).
+> Status: `2.0.0` (M4 release). Sync/async file sink, size-based rotation,
+> bounded queue with backpressure, statistics, fork safety, multi-sink
+> (console/callback), optional gzip archive compression, multi-process file
+> modes, a benchmark report and the 1.x `tlog_*` compatibility shim are available.
 
-## Features (M3)
+## Features (2.0.0)
 
 - C99 + POSIX (`pthread`, `open/write`, `fsync`), no mandatory third-party
   dependency; optional zlib is auto-detected by CMake.
@@ -51,9 +51,11 @@ clean API rewrite (the old 1.x implementation is kept at tag `v1.0.0`).
 - Runtime level filtering (`tl_set_level`) with a fast `tl_enabled()` check.
 - Fixed, parseable record format:
   `[YYYY-MM-DD HH:MM:SS.mmm][LEVEL][file.c:line func] message`.
+- Native instantiated API (`tl_open`/`tl_log`/`tl_close`) plus a 1.x `tlog_*`
+  compatibility shim (`<tlog.h>`; see [docs/compat-1x.md](docs/compat-1x.md)).
 - CMake install/export (`find_package(TinyLog)`, `TinyLog::tinylog`) and a
   pkg-config file.
-- Ten unit tests, an example, a benchmark program and report, and CI
+- Eleven unit tests, an example, a benchmark program and report, and CI
   (gcc/clang + ASan/UBSan + TSan).
 
 ## Quick start
@@ -173,13 +175,37 @@ rationale and the comparison with pymumu/tinylog.
 
 ## Roadmap
 
+## 1.x compatibility shim
+
+Existing code keeps `#include <tlog.h>` and links the same `libtinylog`; the
+1.x functions (`tlog_init`, `tlog_open`, `tlog_printf`, `tlog_info`, ...) and
+the C++ stream macros work unchanged. Mapping highlights: `TLOG_NONBLOCK` maps
+to the drop queue policy, `TLOG_MULTI_WRITE` to shared-file mode, `TLOG_SCREEN*`
+to the stderr console, default level is `TLOG_INFO`, and gzip archives are on by
+default (silently disabled when built without zlib).
+
+Known differences (full table in [docs/compat-1x.md](docs/compat-1x.md)):
+- `TLOG_NOTICE` is recorded as `INFO`; console output goes to stderr instead of
+  stdout; `TLOG_SEGMENT` and `TLOG_FORMAT_NO_PREFIX` are ignored;
+  `tlog_set_early_printf` only stores its arguments.
+- Output callbacks (`tlog_reg_output_func` / `tlog_reg_log_output_func`)
+  replace the file sink for the records they handle; `tlog_reg_format_func`
+  only applies on the callback path.
+- `tlog_set_logfile`, `tlog_setlogscreen`, `tlog_logcount` and
+  `tlog_set_permission` flush and reopen the underlying 2.x logger (do not call
+  them concurrently with logging); archive permission arguments are ignored.
+- New code should use the native 2.x API for the full feature set.
+
+## Roadmap
+
 - **M1**: repository skeleton, public header, sync file sink, size-based
   rotation, unit tests and CI.
 - **M2**: bounded async queue, backpressure/drop/overwrite policies,
   statistics, fork safety, and concurrency/queue/fork tests.
-- **M3 (current)**: multi-sink (console/color/callback), optional zlib gzip
-  archive compression, multi-process file semantics, benchmark report.
-- **M4**: 1.x `tlog_*` compatibility shim, documentation polish, v2.0.0 release.
+- **M3**: multi-sink (console/color/callback), optional zlib gzip archive
+  compression, multi-process file semantics, benchmark report.
+- **M4 (done, v2.0.0)**: 1.x `tlog_*` compatibility shim, documentation polish,
+  version 2.0.0.
 
 ## License
 
