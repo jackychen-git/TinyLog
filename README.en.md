@@ -7,24 +7,42 @@ A small, predictable C99 logging library for POSIX / embedded Linux: predictable
 Inspired by [pymumu/tinylog](https://github.com/pymumu/tinylog); the 2.x line is a
 clean API rewrite (the old 1.x implementation is kept at tag `v1.0.0`).
 
-> Status: `2.0.0-dev` (M2). Sync file sink, size-based rotation, bounded async
-> queue with backpressure policies, runtime statistics and fork safety are
-> available; multi-sink and compression are on the [roadmap](#roadmap).
+> Status: `2.0.0-dev` (M3). Sync/async file sink, size-based rotation, bounded
+> queue with backpressure, statistics, fork safety, multi-sink (console/callback),
+> optional gzip archive compression, multi-process file modes and a benchmark
+> report are available; the compatibility shim is on the [roadmap](#roadmap).
 
-## Features (M2)
+## Features (M3)
 
-- C99 + POSIX (`pthread`, `open/write`, `fsync`), no third-party dependencies.
+- C99 + POSIX (`pthread`, `open/write`, `fsync`), no mandatory third-party
+  dependency; optional zlib is auto-detected by CMake.
 - Thread-safe sync or async file sink: `O_APPEND` writes, `tl_flush()` calls `fsync`.
 - Bounded async queue (`queue_bytes` memory budget, single consumer thread):
   - `TL_QUEUE_BLOCK`: wait for space, optionally bounded by `block_timeout_ms`;
   - `TL_QUEUE_DROP`: drop the new record when the queue is full;
   - `TL_QUEUE_OVERWRITE`: drop the oldest queued records to make room;
   - a record larger than `queue_bytes` itself is dropped whole in every mode.
+- Multi-sink (`tl_config.flags` / `callback`):
+  - file (primary sink, always on);
+  - console `TL_FLAG_CONSOLE` (stderr), with ANSI level colors via `TL_FLAG_CONSOLE_COLOR`;
+  - callback `callback`: receives the full NUL-terminated record and its level
+    (runs on the writing thread; must be fast and must not re-enter the logger).
+  Sync mode dispatches on the calling thread, async mode on the worker; sinks of
+  one logger always see records in the same order.
+- Optional gzip archive compression `TL_FLAG_COMPRESS`: rotation writes standard
+  `.gz` archives (`path.1.gz`, readable by `zcat`) in-process via zlib, with no
+  external process. Without zlib at build time, enabling the flag returns `-ENOTSUP`.
+- Multi-process semantics:
+  - `TL_FLAG_PROCESS_SUFFIX`: per-process file `path.<pid>` (recommended default,
+    no sharing contention);
+  - `TL_FLAG_SHARED_FILE`: explicit shared file coordinated with `flock` on
+    `path.lock`, inode-change detection and automatic reopen; all processes must
+    use identical `max_size`/`max_files`/`compress` settings.
 - `tl_get_stats()`: written records/bytes, dropped, errors, flushes, queue usage
   and high-water mark.
 - Fork safe: a forked child does not reuse the parent's worker; it discards its
-  copy of the queued records (the parent's worker still writes them) and switches
-  the logger to synchronous writes, with no duplicates and no deadlock.
+  copy of the queued records and switches the logger to synchronous writes; the
+  shared-file lock fd is reopened in the child.
 - Creates parent directories automatically; configurable file mode (default `0640`).
 - Size-based rotation: archives are `app.log.1` (newest) ... `app.log.N` (oldest);
   `max_files` controls retention, `0` keeps all archives.
@@ -35,7 +53,8 @@ clean API rewrite (the old 1.x implementation is kept at tag `v1.0.0`).
   `[YYYY-MM-DD HH:MM:SS.mmm][LEVEL][file.c:line func] message`.
 - CMake install/export (`find_package(TinyLog)`, `TinyLog::tinylog`) and a
   pkg-config file.
-- Seven unit tests, an example, and CI (gcc/clang + ASan/UBSan + TSan).
+- Ten unit tests, an example, a benchmark program and report, and CI
+  (gcc/clang + ASan/UBSan + TSan).
 
 ## Quick start
 
@@ -52,6 +71,7 @@ int main(void)
     cfg.queue_bytes = 64 * 1024; /* optional 64 KiB bounded async queue; 0 = sync */
     cfg.queue_mode = TL_QUEUE_BLOCK;
     cfg.block_timeout_ms = 100;   /* full queue waits up to 100 ms, then drops */
+    cfg.flags = TL_FLAG_CONSOLE | TL_FLAG_PROCESS_SUFFIX; /* optional stderr + per-pid file */
 
     tl_logger *log = NULL;
     if (tl_open(&log, &cfg) != 0)
@@ -94,6 +114,7 @@ cc -std=c99 -Iinclude examples/basic/main.c src/tlog.c -lpthread -o demo && ./de
 | `tl_enabled(log, level)` | Whether a level would be written |
 | `tl_level_name(level)` | Level name string |
 | `tl_get_stats(log, &stats)` | Written/dropped/error/flush counters plus queue usage and high-water mark |
+| `TL_FLAG_*` / `callback` / `userdata` | Multi-sink (console/color/callback), gzip compression, multi-process file modes |
 
 See the comments in [`include/tinylog/tlog.h`](include/tinylog/tlog.h) for the
 full field and return-value semantics.
@@ -138,6 +159,14 @@ target_link_libraries(app PRIVATE TinyLog::tinylog)
   the next record arrives.
 - Archive numbering: smaller index means newer. With `max_files > 0`, archives
   beyond the limit are deleted.
+- With `TL_FLAG_COMPRESS`, the active file is gzip-compressed to `path.1.gz` via
+  zlib before being unlinked; existing archives shift up keeping their `.gz`
+  suffix. Compression runs on the writing thread (the async worker, not callers).
+- With `TL_FLAG_SHARED_FILE`, each write batch holds `flock` on `path.lock`,
+  checks the active path's inode and reopens it if another process rotated, and
+  performs rotation under the same lock.
+- Benchmark results are in [docs/benchmark.md](docs/benchmark.md) (generated by
+  `bench/bench.c`, CMake option `-DTINYLOG_BUILD_BENCH=ON`).
 
 See [docs/design-proposal.md](docs/design-proposal.md) (Chinese) for the design
 rationale and the comparison with pymumu/tinylog.
@@ -146,10 +175,10 @@ rationale and the comparison with pymumu/tinylog.
 
 - **M1**: repository skeleton, public header, sync file sink, size-based
   rotation, unit tests and CI.
-- **M2 (current)**: bounded async queue, backpressure/drop/overwrite policies,
+- **M2**: bounded async queue, backpressure/drop/overwrite policies,
   statistics, fork safety, and concurrency/queue/fork tests.
-- **M3**: multiple sinks, optional built-in compression, explicit multi-process
-  semantics, benchmark report.
+- **M3 (current)**: multi-sink (console/color/callback), optional zlib gzip
+  archive compression, multi-process file semantics, benchmark report.
 - **M4**: 1.x `tlog_*` compatibility shim, documentation polish, v2.0.0 release.
 
 ## License

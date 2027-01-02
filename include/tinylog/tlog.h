@@ -45,6 +45,25 @@ typedef enum {
     TL_QUEUE_OVERWRITE  /* drop the oldest queued records to make room */
 } tl_queue_mode;
 
+/* tl_config.flags bits. */
+#define TL_FLAG_PROCESS_SUFFIX 0x01u /* append ".<pid>" to the log path */
+#define TL_FLAG_SHARED_FILE    0x02u /* flock-coordinated file sharing across processes */
+#define TL_FLAG_CONSOLE        0x04u /* also write records to stderr */
+#define TL_FLAG_CONSOLE_COLOR  0x08u /* ANSI color for the console sink */
+#define TL_FLAG_COMPRESS       0x10u /* gzip rotated archives (*.gz); needs zlib */
+#define TL_FLAG_ALL (TL_FLAG_PROCESS_SUFFIX | TL_FLAG_SHARED_FILE | \
+                     TL_FLAG_CONSOLE | TL_FLAG_CONSOLE_COLOR | TL_FLAG_COMPRESS)
+
+/*
+ * Optional callback sink. Invoked for every record that reaches the sink
+ * stage, with the complete NUL-terminated record (including trailing '\n').
+ * It runs on the writing thread (the async worker in async mode) while the
+ * logger's file lock is held: keep it fast and never call back into the same
+ * logger (tl_log/tl_flush/tl_close on it) from inside the callback.
+ */
+typedef void (*tl_log_callback)(void *userdata, tl_level level,
+                                const char *record, size_t len);
+
 /*
  * Logger configuration. Zero-initialise, then set the fields you need, or
  * start from TL_CONFIG_DEFAULT_INIT.
@@ -58,10 +77,13 @@ typedef struct {
     size_t      queue_bytes;      /* async queue memory budget; 0 = synchronous */
     unsigned    queue_mode;       /* tl_queue_mode; default TL_QUEUE_BLOCK */
     unsigned    block_timeout_ms; /* TL_QUEUE_BLOCK wait limit; 0 = wait forever */
+    unsigned    flags;            /* TL_FLAG_* bits */
+    tl_log_callback callback;     /* optional callback sink; NULL = none */
+    void       *userdata;         /* passed to callback */
 } tl_config;
 
 #define TL_CONFIG_DEFAULT_INIT \
-    { NULL, 0, 0, 0640, TL_INFO, 0, TL_QUEUE_BLOCK, 0 }
+    { NULL, 0, 0, 0640, TL_INFO, 0, TL_QUEUE_BLOCK, 0, 0, NULL, NULL }
 
 /* Runtime counters. All fields are cumulative since tl_open(). */
 typedef struct {
@@ -79,6 +101,9 @@ typedef struct {
 /*
  * Open a logger. On success 0 is stored in *out and 0 is returned.
  * On failure *out is NULL and a negative errno value is returned.
+ * TL_FLAG_COMPRESS returns -ENOTSUP when the library was built without zlib.
+ * TL_FLAG_SHARED_FILE makes writes/rotation coherent across cooperating
+ * processes that open the same path with identical rotation settings.
  */
 int tl_open(tl_logger **out, const tl_config *cfg);
 

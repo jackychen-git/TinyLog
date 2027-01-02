@@ -15,10 +15,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef TINYLOG_HAVE_ZLIB
+#include <zlib.h>
+#define TL_HAVE_ZLIB 1
+#else
+#define TL_HAVE_ZLIB 0
+#endif
 
 #define TL_BATCH_RECORDS 64
 #define TL_BATCH_BYTES (64u * 1024u)
@@ -26,15 +34,21 @@
 typedef struct tl_node {
     struct tl_node *next;
     size_t len;
+    unsigned char level;
     unsigned char data[];
 } tl_node;
 
 struct tl_logger {
     int fd;
+    int lock_fd;        /* lock file for TL_FLAG_SHARED_FILE, else -1 */
+    char *lock_path;    /* "<path>.lock" when shared, else NULL */
     char *path;
     size_t max_size;
     unsigned max_files;
     unsigned file_perm;
+    unsigned flags;
+    tl_log_callback callback;
+    void *userdata;
     tl_level level;
     size_t file_size;
 
@@ -234,12 +248,12 @@ static int reopen_file(tl_logger *log)
     return 0;
 }
 
-static char *join_index_path(const char *path, unsigned index)
+static char *join_archive_path(const char *path, unsigned index, int gz)
 {
-    size_t need = strlen(path) + 1 + 10 + 1;
+    size_t need = strlen(path) + 1 + 10 + (gz ? 3 : 0) + 1;
     char *out = (char *)malloc(need);
     if (out == NULL) return NULL;
-    snprintf(out, need, "%s.%u", path, index);
+    snprintf(out, need, "%s.%u%s", path, index, gz ? ".gz" : "");
     return out;
 }
 
@@ -256,7 +270,7 @@ static char *dir_of(const char *path)
     return dir;
 }
 
-/* Highest numeric suffix N among "<path>.<N>" files in the same directory. */
+/* Highest numeric suffix N among "<path>.<N>[.gz]" files in the directory. */
 static unsigned highest_archive_index(const char *path)
 {
     char *dir = dir_of(path);
@@ -279,7 +293,8 @@ static unsigned highest_archive_index(const char *path)
         char *end = NULL;
         errno = 0;
         unsigned long value = strtoul(digits, &end, 10);
-        if (errno != 0 || end == digits || *end != '\0') continue;
+        if (errno != 0 || end == digits) continue;
+        if (strcmp(end, "") != 0 && strcmp(end, ".gz") != 0) continue;
         if (value > 0 && value <= (unsigned long)UINT_MAX && (unsigned)value > highest) {
             highest = (unsigned)value;
         }
@@ -288,47 +303,62 @@ static unsigned highest_archive_index(const char *path)
     return highest;
 }
 
+/* 0 = absent, 1 = plain archive, 2 = gzip archive. */
+static int archive_kind(const char *path, unsigned index)
+{
+    char *plain = join_archive_path(path, index, 0);
+    char *gz = join_archive_path(path, index, 1);
+    int kind = 0;
+    struct stat st;
+    if (gz != NULL && stat(gz, &st) == 0) {
+        kind = 2;
+    } else if (plain != NULL && stat(plain, &st) == 0) {
+        kind = 1;
+    }
+    free(plain);
+    free(gz);
+    return kind;
+}
+
 /*
- * Rename the active file into the archive sequence:
- *   path        -> path.1        (newest archive)
- *   path.1      -> path.2
- *   ...
- * When max_files > 0 only path.1 .. path.<max_files> are kept.
- * When max_files == 0 all archives are kept (numbering continues).
+ * Shift existing archives up by one so that index 1 is free for the active
+ * file: path.<j>[.gz] -> path.<j+1>[.gz]. With max_files > 0 only indices
+ * 1..max_files are kept. Returns 0 or a negative errno.
  */
-static int rename_archives(tl_logger *log)
+static int shift_archives(tl_logger *log)
 {
     unsigned current = highest_archive_index(log->path);
-    int rc = 0;
 
     if (log->max_files > 0 && current >= log->max_files) {
-        unsigned i = log->max_files;
-        while (i <= current) {
-            char *p = join_index_path(log->path, i);
-            if (p == NULL) return -ENOMEM;
-            if (unlink(p) != 0 && errno != ENOENT) {
-                rc = -errno;
+        for (unsigned i = log->max_files; i <= current; ++i) {
+            for (int gz = 0; gz <= 1; ++gz) {
+                char *p = join_archive_path(log->path, i, gz);
+                if (p == NULL) return -ENOMEM;
+                if (unlink(p) != 0 && errno != ENOENT) {
+                    int rc = -errno;
+                    free(p);
+                    return rc;
+                }
                 free(p);
-                return rc;
             }
-            free(p);
             if (i == UINT_MAX) break;
-            ++i;
         }
         current = log->max_files - 1;
     }
 
-    /* Shift every existing archive up by one so that path.1 is the newest. */
     for (unsigned j = current; j >= 1; --j) {
-        char *src = join_index_path(log->path, j);
-        char *dst = join_index_path(log->path, j + 1);
+        int kind = archive_kind(log->path, j);
+        if (kind == 0) continue;
+        int gz = (kind == 2);
+        char *src = join_archive_path(log->path, j, gz);
+        char *dst = join_archive_path(log->path, j + 1, gz);
         if (src == NULL || dst == NULL) {
             free(src);
             free(dst);
             return -ENOMEM;
         }
         if (rename(src, dst) != 0 && errno != ENOENT) {
-            rc = -errno;
+            int rc = -errno;
             free(src);
             free(dst);
             return rc;
@@ -336,11 +366,49 @@ static int rename_archives(tl_logger *log)
         free(src);
         free(dst);
     }
-    char *first = join_index_path(log->path, 1);
-    if (first == NULL) return -ENOMEM;
-    if (rename(log->path, first) != 0 && errno != ENOENT) rc = -errno;
-    free(first);
+    return 0;
+}
+
+static int compress_archive(const char *src, const char *dst, unsigned perm)
+{
+#if TL_HAVE_ZLIB
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return -errno;
+    gzFile gz = gzopen(dst, "wb");
+    if (gz == NULL) {
+        close(in);
+        return -EIO;
+    }
+    int rc = 0;
+    char buf[16384];
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            break;
+        }
+        if (n == 0) break;
+        if (gzwrite(gz, buf, (unsigned)n) != (int)n) {
+            rc = -EIO;
+            break;
+        }
+    }
+    close(in);
+    if (gzclose(gz) != Z_OK && rc == 0) rc = -EIO;
+    if (rc == 0) {
+        (void)chmod(dst, (mode_t)perm);
+        if (unlink(src) != 0) rc = -errno;
+    } else {
+        (void)unlink(dst);
+    }
     return rc;
+#else
+    (void)src;
+    (void)dst;
+    (void)perm;
+    return -ENOTSUP;
+#endif
 }
 
 static int rotate_locked(tl_logger *log)
@@ -349,25 +417,147 @@ static int rotate_locked(tl_logger *log)
         close(log->fd);
         log->fd = -1;
     }
-    int rc = rename_archives(log);
+    int rc = shift_archives(log);
+    if (rc == 0 && (log->flags & TL_FLAG_COMPRESS)) {
+        char *dst = join_archive_path(log->path, 1, 1);
+        if (dst == NULL) {
+            rc = -ENOMEM;
+        } else {
+            rc = compress_archive(log->path, dst, log->file_perm);
+            free(dst);
+        }
+    } else if (rc == 0) {
+        char *dst = join_archive_path(log->path, 1, 0);
+        if (dst == NULL) {
+            rc = -ENOMEM;
+        } else {
+            if (rename(log->path, dst) != 0 && errno != ENOENT) rc = -errno;
+            free(dst);
+        }
+    }
     int reopen_rc = reopen_file(log);
     if (rc != 0) return rc;
     return reopen_rc;
 }
 
+static void shared_lock(tl_logger *log)
+{
+    if ((log->flags & TL_FLAG_SHARED_FILE) && log->lock_fd >= 0) {
+        while (flock(log->lock_fd, LOCK_EX) != 0 && errno == EINTR) {}
+    }
+}
+
+static void shared_unlock(tl_logger *log)
+{
+    if ((log->flags & TL_FLAG_SHARED_FILE) && log->lock_fd >= 0) {
+        (void)flock(log->lock_fd, LOCK_UN);
+    }
+}
+
+/*
+ * In shared-file mode, follow rotations performed by other processes: reopen
+ * the active path when our fd points at a renamed inode, or create it when
+ * another process just rotated it away. Caller holds file_lock and flock.
+ */
+static int refresh_shared_locked(tl_logger *log)
+{
+    if (!(log->flags & TL_FLAG_SHARED_FILE)) return 0;
+
+    struct stat pst;
+    if (stat(log->path, &pst) != 0) {
+        if (errno != ENOENT) return -errno;
+        if (log->fd >= 0) {
+            close(log->fd);
+            log->fd = -1;
+        }
+        return reopen_file(log);
+    }
+
+    struct stat fst;
+    if (log->fd >= 0 && fstat(log->fd, &fst) == 0 &&
+        fst.st_dev == pst.st_dev && fst.st_ino == pst.st_ino) {
+        log->file_size = (size_t)pst.st_size;
+        return 0;
+    }
+    if (log->fd >= 0) {
+        close(log->fd);
+        log->fd = -1;
+    }
+    return reopen_file(log);
+}
+
 /* Caller holds file_lock. */
 static int write_locked(tl_logger *log, const char *buf, size_t len)
 {
+    int rc = refresh_shared_locked(log);
+    if (rc != 0) return rc;
     if (log->fd < 0) return -EBADF;
     if (log->max_size > 0 && log->file_size > 0 &&
         (log->file_size >= log->max_size || len > log->max_size - log->file_size)) {
-        int rc = rotate_locked(log);
+        rc = rotate_locked(log);
         if (rc != 0) return rc;
     }
-    int rc = write_full(log->fd, buf, len);
+    rc = write_full(log->fd, buf, len);
     if (rc != 0) return rc;
     log->file_size += len;
     return 0;
+}
+
+static int write_console_record(tl_logger *log, tl_level level,
+                                const char *buf, size_t len)
+{
+    const char *color = NULL;
+    if (log->flags & TL_FLAG_CONSOLE_COLOR) {
+        switch (level) {
+        case TL_DEBUG: color = "\x1b[36m"; break;
+        case TL_INFO:  color = "\x1b[32m"; break;
+        case TL_WARN:  color = "\x1b[33m"; break;
+        case TL_ERROR: color = "\x1b[31m"; break;
+        case TL_FATAL: color = "\x1b[1;31m"; break;
+        default: color = NULL; break;
+        }
+    }
+    int rc = 0;
+    if (color != NULL) {
+        rc = write_full(STDERR_FILENO, color, strlen(color));
+        if (rc != 0) return rc;
+    }
+    rc = write_full(STDERR_FILENO, buf, len);
+    if (rc == 0 && color != NULL) {
+        rc = write_full(STDERR_FILENO, "\x1b[0m", 4);
+    }
+    return rc;
+}
+
+/*
+ * Send one record to every configured sink: primary file, optional console,
+ * optional callback. Caller holds file_lock and the inter-process lock.
+ */
+static int deliver_locked(tl_logger *log, tl_level level,
+                          const char *buf, size_t len)
+{
+    int rc = write_locked(log, buf, len);
+    pthread_mutex_lock(&log->queue_lock);
+    if (rc == 0) {
+        ++log->written;
+        log->bytes_written += len;
+    } else {
+        ++log->errors;
+    }
+    pthread_mutex_unlock(&log->queue_lock);
+
+    if (log->flags & TL_FLAG_CONSOLE) {
+        int console_rc = write_console_record(log, level, buf, len);
+        if (console_rc != 0) {
+            pthread_mutex_lock(&log->queue_lock);
+            ++log->errors;
+            pthread_mutex_unlock(&log->queue_lock);
+        }
+    }
+    if (log->callback != NULL) {
+        log->callback(log->userdata, level, buf, len);
+    }
+    return rc;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -414,6 +604,11 @@ static void fork_child(void)
         pthread_cond_init(&log->idle, NULL);
         log->worker_started = 0;
         log->worker_busy = 0;
+        /* Our inherited lock fd shares flock state with the parent. */
+        if (log->lock_fd >= 0 && log->lock_path != NULL) {
+            close(log->lock_fd);
+            log->lock_fd = open(log->lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        }
         /* The child has no worker thread: drain the backlog synchronously. */
         if (log->queue_bytes > 0 && !log->sync_after_fork) {
             log->child_reset = 1;
@@ -493,7 +688,8 @@ static void add_wait_ms(struct timespec *ts, unsigned ms)
     }
 }
 
-static int enqueue_record(tl_logger *log, const char *data, size_t len)
+static int enqueue_record(tl_logger *log, tl_level level,
+                          const char *data, size_t len)
 {
     if (len > log->queue_bytes) {
         pthread_mutex_lock(&log->queue_lock);
@@ -502,7 +698,7 @@ static int enqueue_record(tl_logger *log, const char *data, size_t len)
         return -EAGAIN;
     }
 
-    tl_node *node = (tl_node *)malloc(sizeof(*node) + len);
+    tl_node *node = (tl_node *)malloc(sizeof(*node) + len + 1);
     if (node == NULL) {
         pthread_mutex_lock(&log->queue_lock);
         ++log->dropped;
@@ -511,7 +707,9 @@ static int enqueue_record(tl_logger *log, const char *data, size_t len)
     }
     node->next = NULL;
     node->len = len;
+    node->level = (unsigned char)level;
     memcpy(node->data, data, len);
+    node->data[len] = '\0';
 
     pthread_mutex_lock(&log->queue_lock);
     if (log->closing) {
@@ -625,48 +823,27 @@ static void *worker_main(void *arg)
         pthread_cond_broadcast(&log->not_full);
         pthread_mutex_unlock(&log->queue_lock);
 
-        uint64_t w = 0;
-        uint64_t b = 0;
-        uint64_t e = 0;
         pthread_mutex_lock(&log->file_lock);
+        shared_lock(log);
         while (batch_head != NULL) {
             tl_node *next = batch_head->next;
-            int rc = write_locked(log, (const char *)batch_head->data, batch_head->len);
-            if (rc == 0) {
-                ++w;
-                b += batch_head->len;
-            } else {
-                ++e;
-            }
+            (void)deliver_locked(log, (tl_level)batch_head->level,
+                                 (const char *)batch_head->data, batch_head->len);
             free(batch_head);
             batch_head = next;
         }
+        shared_unlock(log);
+        pthread_mutex_unlock(&log->file_lock);
         pthread_mutex_lock(&log->queue_lock);
-        log->written += w;
-        log->bytes_written += b;
-        log->errors += e;
         log->worker_busy = 0;
         if (log->head == NULL) {
             pthread_cond_broadcast(&log->idle);
         }
         pthread_mutex_unlock(&log->queue_lock);
-        pthread_mutex_unlock(&log->file_lock);
     }
     return NULL;
 }
 
-/* Caller holds file_lock. */
-static void account_write_locked(tl_logger *log, int rc, size_t len)
-{
-    pthread_mutex_lock(&log->queue_lock);
-    if (rc == 0) {
-        ++log->written;
-        log->bytes_written += len;
-    } else {
-        ++log->errors;
-    }
-    pthread_mutex_unlock(&log->queue_lock);
-}
 
 /* ------------------------------------------------------------------------- */
 /* Public API                                                                */
@@ -680,18 +857,36 @@ int tl_open(tl_logger **out, const tl_config *cfg)
     if (!level_valid(cfg->level)) return -EINVAL;
     if (cfg->queue_mode > (unsigned)TL_QUEUE_OVERWRITE) return -EINVAL;
     if (cfg->file_perm > 0777) return -EINVAL;
+    if ((cfg->flags & ~TL_FLAG_ALL) != 0) return -EINVAL;
+    if ((cfg->flags & TL_FLAG_COMPRESS) && !TL_HAVE_ZLIB) return -ENOTSUP;
 
     tl_logger *log = (tl_logger *)calloc(1, sizeof(*log));
     if (log == NULL) return -ENOMEM;
     log->fd = -1;
+    log->lock_fd = -1;
     log->path = strdup(cfg->path);
     if (log->path == NULL) {
         free(log);
         return -ENOMEM;
     }
+    if (cfg->flags & TL_FLAG_PROCESS_SUFFIX) {
+        size_t need = strlen(log->path) + 1 + 24;
+        char *suffixed = (char *)malloc(need);
+        if (suffixed == NULL) {
+            free(log->path);
+            free(log);
+            return -ENOMEM;
+        }
+        snprintf(suffixed, need, "%s.%ld", log->path, (long)getpid());
+        free(log->path);
+        log->path = suffixed;
+    }
     log->max_size = cfg->max_size;
     log->max_files = cfg->max_files;
     log->file_perm = (cfg->file_perm != 0) ? cfg->file_perm : 0640;
+    log->flags = cfg->flags;
+    log->callback = cfg->callback;
+    log->userdata = cfg->userdata;
     log->level = cfg->level;
     log->queue_bytes = cfg->queue_bytes;
     log->queue_mode = cfg->queue_mode;
@@ -734,13 +929,26 @@ int tl_open(tl_logger **out, const tl_config *cfg)
     }
 
     int rc = ensure_parent_dirs(log->path);
+    if (rc == 0 && (log->flags & TL_FLAG_SHARED_FILE)) {
+        size_t need = strlen(log->path) + 6;
+        log->lock_path = (char *)malloc(need);
+        if (log->lock_path == NULL) {
+            rc = -ENOMEM;
+        } else {
+            snprintf(log->lock_path, need, "%s.lock", log->path);
+            log->lock_fd = open(log->lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (log->lock_fd < 0) rc = -errno;
+        }
+    }
     if (rc == 0) rc = reopen_file(log);
     if (rc != 0) {
+        if (log->lock_fd >= 0) close(log->lock_fd);
         pthread_cond_destroy(&log->idle);
         pthread_cond_destroy(&log->not_full);
         pthread_cond_destroy(&log->not_empty);
         pthread_mutex_destroy(&log->queue_lock);
         pthread_mutex_destroy(&log->file_lock);
+        free(log->lock_path);
         free(log->path);
         free(log);
         return rc;
@@ -750,11 +958,13 @@ int tl_open(tl_logger **out, const tl_config *cfg)
         int prc = pthread_create(&log->worker, NULL, worker_main, log);
         if (prc != 0) {
             close(log->fd);
+            if (log->lock_fd >= 0) close(log->lock_fd);
             pthread_cond_destroy(&log->idle);
             pthread_cond_destroy(&log->not_full);
             pthread_cond_destroy(&log->not_empty);
             pthread_mutex_destroy(&log->queue_lock);
             pthread_mutex_destroy(&log->file_lock);
+            free(log->lock_path);
             free(log->path);
             free(log);
             return -prc;
@@ -803,6 +1013,10 @@ void tl_close(tl_logger *log)
         close(log->fd);
         log->fd = -1;
     }
+    if (log->lock_fd >= 0) {
+        close(log->lock_fd);
+        log->lock_fd = -1;
+    }
     pthread_mutex_unlock(&log->file_lock);
 
     pthread_cond_destroy(&log->idle);
@@ -810,6 +1024,7 @@ void tl_close(tl_logger *log)
     pthread_cond_destroy(&log->not_empty);
     pthread_mutex_destroy(&log->queue_lock);
     pthread_mutex_destroy(&log->file_lock);
+    free(log->lock_path);
     free(log->path);
     free(log);
 }
@@ -829,11 +1044,18 @@ int tl_flush(tl_logger *log)
 
     int rc = 0;
     pthread_mutex_lock(&log->file_lock);
-    if (log->fd < 0) {
+    shared_lock(log);
+    if ((log->flags & TL_FLAG_SHARED_FILE) != 0) {
+        rc = refresh_shared_locked(log);
+    }
+    if (rc != 0) {
+        /* error already recorded below */
+    } else if (log->fd < 0) {
         rc = -EBADF;
     } else if (fsync(log->fd) != 0) {
         rc = -errno;
     }
+    shared_unlock(log);
     pthread_mutex_lock(&log->queue_lock);
     if (rc == 0) {
         ++log->flushes;
@@ -910,11 +1132,12 @@ int tl_vlog(tl_logger *log, tl_level level, const char *file, int line,
     if (rc != 0) return rc;
 
     if (logger_is_async(log)) {
-        rc = enqueue_record(log, record, len);
+        rc = enqueue_record(log, level, record, len);
     } else {
         pthread_mutex_lock(&log->file_lock);
-        rc = write_locked(log, record, len);
-        account_write_locked(log, rc, len);
+        shared_lock(log);
+        rc = deliver_locked(log, level, record, len);
+        shared_unlock(log);
         pthread_mutex_unlock(&log->file_lock);
     }
     if (heap) free(record);

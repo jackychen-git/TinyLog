@@ -8,5 +8,5 @@ Description: Small, predictable C logging library
 URL: https://github.com/jackychen-git/TinyLog
 Version: @PROJECT_VERSION@
 Libs: -L${libdir} -ltinylog
-Libs.private: -lpthread
+Libs.private: @TINYLOG_PC_PRIVATE_LIBS@
 Cflags: -I${includedir}

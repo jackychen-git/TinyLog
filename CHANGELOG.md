@@ -1,5 +1,30 @@
 # TinyLog 更新记录 / Changelog
 
+## v2.0.0-dev — M3（开发中）
+
+### 新增
+
+- 多 sink：`TL_FLAG_CONSOLE`（stderr）、`TL_FLAG_CONSOLE_COLOR`（ANSI 级别颜色）与
+  `tl_config.callback` / `userdata` 回调 sink；同一 logger 的 sink 按记录顺序分发，
+  异步模式下统一在 worker 线程执行。
+- 可选 gzip 归档压缩：`TL_FLAG_COMPRESS`，CMake 自动探测 zlib；轮转生成标准 `path.N.gz`
+  （`zcat` 可读），不依赖外部 gzip 进程；未链接 zlib 时开启返回 `-ENOTSUP`。
+- 多进程文件语义：`TL_FLAG_PROCESS_SUFFIX`（每进程 `path.<pid>`）、
+  `TL_FLAG_SHARED_FILE`（基于 `path.lock` 的 `flock` + inode 变化重开，
+  多进程共享同一文件并安全轮转，要求各进程配置一致）。
+- 基准程序 `bench/bench.c` 与报告 `docs/benchmark.md`（`-DTINYLOG_BUILD_BENCH=ON`）。
+- 新增 3 个测试：`test_sink`（回调/控制台/颜色/异步分发/进程后缀）、
+  `test_compress`（gzip 归档、保留份数、同步/异步压缩）、
+  `test_multiproc`（两进程共享文件并发轮转不丢不重、每进程后缀）。
+
+### 变更
+
+- `tl_config` 末尾新增 `flags`、`callback`、`userdata`，`TL_CONFIG_DEFAULT_INIT` 已更新。
+- `tl_flush()` 在共享文件模式下先对活动文件做 inode 刷新再 `fsync`。
+- `tinylog.pc` 的 `Libs.private` 在启用 zlib 时包含 `-lz`；CMake 导出包按需 `find_dependency(ZLIB)`。
+
+---
+
 ## v2.0.0-dev — M2（开发中）
 
 ### 新增
@@ -47,7 +72,7 @@
 
 ### 计划
 
-- M3：多 sink / 可选压缩 / 多进程语义；M4：1.x 兼容 shim 与 v2.0.0 正式版。
+- M4：1.x 兼容 shim 与 v2.0.0 正式版。
 
 ---
 
