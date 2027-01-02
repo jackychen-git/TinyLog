@@ -1,5 +1,34 @@
 # TinyLog 更新记录 / Changelog
 
+## v2.0.0-dev — M1（开发中）
+
+按 [docs/design-proposal.md](docs/design-proposal.md) 的改进设计重写。2.x 与 1.x API 不兼容；
+1.x 旧实现保留在 tag `v1.0.0` 及更早的 tag 中（见文末历史记录）。
+
+### 新增
+
+- 全新实例化 API：`tl_open` / `tl_close` / `tl_flush` / `tl_log` / `tl_vlog` /
+  `tl_set_level` / `tl_get_level` / `tl_enabled` / `tl_level_name`，以及
+  `tl_debug`、`tl_info`、`tl_warn`、`tl_error`、`tl_fatal` 便捷宏。
+- 同步文件 sink：`O_APPEND` 追加写、自动创建父目录、文件权限可配（默认 `0640`）、
+  `pthread` 互斥保证线程安全、`tl_flush` 执行 `fsync`。
+- 按大小轮转：归档为 `app.log.1`（最新）… `app.log.N`（最旧），`max_files`
+  控制保留份数，`0` 表示全部保留。
+- 单条日志不截断：超过内部栈缓冲的记录自动扩容并完整输出。
+- 行格式：`[YYYY-MM-DD HH:MM:SS.mmm][LEVEL][file.c:line func] message`。
+- CMake 安装/导出（`find_package(TinyLog)`、`TinyLog::tinylog`）与 pkg-config 文件。
+- 4 个单测（文件 sink、级别过滤、轮转、多线程完整性）、示例，以及
+  CI（gcc/clang + ASan/UBSan + TSan）。
+
+### 计划
+
+- M2：有界异步队列、背压策略、统计；M3：多 sink / 可选压缩 / 多进程语义；
+  M4：1.x 兼容 shim 与 v2.0.0 正式版。
+
+---
+
+以下为 1.x 旧实现的历史记录（tag `v1.0.0`）：
+
 ## [v1.0.0](https://github.com/jackychen-git/TinyLog/releases/tag/v1.0.0)
 
 首个稳定版。First stable source API release.

@@ -1,73 +1,131 @@
-# TinyLog 1.0.0
+# TinyLog
 
-[中文](README.md) · [API reference](docs/API.md) · [Changes](CHANGELOG.md) · [Benchmarks (Chinese)](bench/README.md)
+[![CI](https://github.com/jackychen-git/TinyLog/actions/workflows/ci.yml/badge.svg)](https://github.com/jackychen-git/TinyLog/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-TinyLog is a C99 logger for embedded applications. It prints a timestamp, severity, optional module, and source location. Use synchronous output, a main-loop FIFO, or a dedicated FreeRTOS task. The default build needs only the C library and writes to stdout.
+A small, predictable C99 logging library for POSIX / embedded Linux: predictable memory use, no external processes, and no silent truncation of long records.
+Inspired by [pymumu/tinylog](https://github.com/pymumu/tinylog); the 2.x line is a
+clean API rewrite (the old 1.x implementation is kept at tag `v1.0.0`).
 
-## Run the example
+> Status: `2.0.0-dev` (M1). Synchronous file sink and size-based rotation are
+> available; async queue, compression and multi-sink are on the [roadmap](#roadmap).
 
-```sh
-cc -std=c99 -Wall -Wextra -Iinclude src/tinylog.c examples/basic/main.c -o demo
-./demo
-```
+## Features (M1)
 
-On Windows, use `clang` or `gcc`, output `demo.exe` and run `.\demo.exe`. The example uses a deterministic clock:
+- C99 + POSIX (`pthread`, `open/write`, `fsync`), no third-party dependencies.
+- Thread-safe synchronous file sink: `O_APPEND` writes, `tl_flush()` calls `fsync`.
+- Creates parent directories automatically; configurable file mode (default `0640`).
+- Size-based rotation: archives are `app.log.1` (newest) ... `app.log.N` (oldest);
+  `max_files` controls retention, `0` keeps all archives.
+- Long records are never truncated: records that do not fit the internal 640-byte
+  stack buffer are allocated on the heap.
+- Runtime level filtering (`tl_set_level`) with a fast `tl_enabled()` check.
+- Fixed, parseable record format:
+  `[YYYY-MM-DD HH:MM:SS.mmm][LEVEL][file.c:line func] message`.
+- CMake install/export (`find_package(TinyLog)`, `TinyLog::tinylog`) and a
+  pkg-config file.
+- Four unit tests, an example, and CI (gcc/clang + ASan/UBSan + TSan).
 
-```text
-[00001234][DEBUG][main.c:19] ADC value: 2048
-[00001250][INFO ][main.c:21] System started
-[00001560][WARN ][main.c:23] Temperature too high
-[00002000][ERROR][main.c:25] Sensor read failed
-```
-
-## Build and test with CMake
-
-Use CMake 3.16 or newer. Examples and tests are opt-in.
-
-```sh
-cmake -S . -B build/host -DTINYLOG_BUILD_EXAMPLES=ON -DTINYLOG_BUILD_TESTS=ON
-cmake --build build/host --config Release
-cd build/host
-ctest -C Release --output-on-failure
-```
-
-The host examples are `tinylog_basic` and `tinylog_modules`. For an existing target, add the repository as a subdirectory:
-
-```cmake
-add_subdirectory(third_party/TinyLog)
-target_link_libraries(firmware PRIVATE TinyLog::tinylog)
-```
-
-Alternatively compile [src/tinylog.c](src/tinylog.c) and add [include/](include/) to your include path. Keep configuration consistent across the library and its callers. Use `ON/OFF` in CMake and `1/0` with the C preprocessor.
-
-## Use it
+## Quick start
 
 ```c
-#define TINYLOG_MODULE "ADC"
-#define TINYLOG_MODULE_MIN_LEVEL TINYLOG_FILTER_WARN
-#include "tinylog.h"
+#include <tinylog/tlog.h>
 
-void check_adc(int reading)
+int main(void)
 {
-    LOG_DEBUG("raw=%d", reading); /* removed at preprocessing time */
-    if (reading > 4000) {
-        LOG_WARN("high reading: %d", reading);
-    }
+    tl_config cfg = TL_CONFIG_DEFAULT_INIT;
+    cfg.path = "app.log";
+    cfg.max_size = 64 * 1024;  /* rotate above 64 KiB */
+    cfg.max_files = 3;         /* keep app.log.1 .. app.log.3 */
+    cfg.level = TL_INFO;
+
+    tl_logger *log = NULL;
+    if (tl_open(&log, &cfg) != 0)
+        return 1;
+
+    tl_info(log, "server started on port %d", 8080);
+    tl_warn(log, "disk usage is at %d%%", 81);
+    tl_error(log, "code=%d msg=%s", 5, "sample error");
+    tl_debug(log, "filtered out at INFO level");
+
+    tl_close(log);
+    return 0;
 }
 ```
 
-Set the module name and threshold before the first include of `tinylog.h` in a translation unit. The stricter of the module and global thresholds wins. Filtered arguments are **not evaluated**. Pass untrusted strings as data using `LOG_INFO("%s", text)`.
+Sample output:
 
-- **Synchronous (default):** register a millisecond clock with `tinylog_set_clock` and a custom sink with `tinylog_set_output` if needed. Without a clock the timestamp is zero. A slow sink can block the caller.
-- **Bare-metal FIFO:** enable `TINYLOG_ENABLE_ASYNC` and call `tinylog_process(1)` periodically in the main loop. This limits records, not time. Use one execution context.
-- **FreeRTOS:** enable `TINYLOG_ENABLE_FREERTOS` instead, enable static allocation in the kernel, register callbacks and call `tinylog_freertos_start()` before starting the scheduler. With CMake, provide a configured `freertos_kernel` target before adding TinyLog. Producers do not wait for queue space. Only this mode supports multiple tasks.
+```text
+[2026-01-02 15:44:00.123][INFO ][main.c:14 main] server started on port 8080
+[2026-01-02 15:44:00.124][WARN ][main.c:15 main] disk usage is at 81%
+[2026-01-02 15:44:00.124][ERROR][main.c:16 main] code=5 msg=sample error
+```
 
-Both queues drop new records when full. Monitor `tinylog_dropped()` and `tinylog_output_errors()`. No mode supports ISR calls or reentrant callbacks. The default 256-byte buffer includes the newline and terminating NUL. Long records are truncated by byte. The sink must consume the data before returning.
+Compile directly with gcc:
 
-## Examples and limits
+```sh
+cc -std=c99 -Iinclude examples/basic/main.c src/tlog.c -lpthread -o demo && ./demo
+```
 
-[Basic](examples/basic/main.c) · [Modules](examples/modules/main.c) · [STM32F4 UART](examples/stm32f4/tinylog_uart.c) · [FreeRTOS](examples/freertos/main.c)
+## API overview
 
-For STM32F4, enable `TINYLOG_USE_STM32F4_HAL=1` when compiling the adapter, initialize an 8-bit UART, then call `tinylog_uart_init` with a persistent handle. The example uses a blocking HAL transfer, not DMA. The formatting path still requires C99 `snprintf` and `vsnprintf` when stdout is disabled. Validate stack use and serial timing on your board.
+| Function | Description |
+| --- | --- |
+| `tl_open(&log, &cfg)` | Open a logger; returns a negative errno value on failure |
+| `tl_close(log)` | `fsync`, close and free; `tl_close(NULL)` is safe |
+| `tl_log(...)` / `tl_vlog(...)` | Write one record; returns 0 on success (including filtered) |
+| `tl_debug()` ... `tl_fatal()` | Convenience macros that add file, line and function |
+| `tl_flush(log)` | `fsync` the log file |
+| `tl_set_level()` / `tl_get_level()` | Change/query the minimum level (thread-safe) |
+| `tl_enabled(log, level)` | Whether a level would be written |
+| `tl_level_name(level)` | Level name string |
 
-See the [1.x source compatibility policy](docs/API.md) and [MIT license](LICENSE).
+See the comments in [`include/tinylog/tlog.h`](include/tinylog/tlog.h) for the
+full field and return-value semantics.
+
+## Build and test
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+Install (library, headers, CMake package config and `tinylog.pc`):
+
+```sh
+cmake --install build --prefix /usr/local
+```
+
+Use it from another CMake project:
+
+```cmake
+find_package(TinyLog 2 REQUIRED)
+target_link_libraries(app PRIVATE TinyLog::tinylog)
+```
+
+## Design notes
+
+- Records are formatted on the calling thread and serialized under a mutex, so
+  concurrent lines never interleave.
+- Rotation closes the active file, renames archives, then reopens a fresh file.
+- A single record larger than `max_size` is written whole; rotation happens when
+  the next record arrives.
+- Archive numbering: smaller index means newer. With `max_files > 0`, archives
+  beyond the limit are deleted.
+
+See [docs/design-proposal.md](docs/design-proposal.md) (Chinese) for the design
+rationale and the comparison with pymumu/tinylog.
+
+## Roadmap
+
+- **M1 (current)**: repository skeleton, public header, sync file sink, size-based
+  rotation, unit tests and CI.
+- **M2**: bounded async queue, backpressure/drop policies, statistics, fork safety.
+- **M3**: multiple sinks, optional built-in compression, explicit multi-process
+  semantics, benchmark report.
+- **M4**: 1.x `tlog_*` compatibility shim, documentation polish, v2.0.0 release.
+
+## License
+
+[MIT](LICENSE)

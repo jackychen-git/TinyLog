@@ -1,37 +1,59 @@
-#define TINYLOG_MODULE "ADC"
-#include "tinylog.h"
-#include <stdio.h>
-#include <string.h>
+#define _POSIX_C_SOURCE 200809L
 
-static unsigned ticks, calls;
-static uint32_t tick(void) { return ++ticks; }
+#include <tinylog/tlog.h>
+#include "test_util.h"
 
-static size_t capture(const char *data, size_t n, void *ctx)
-{
-    (void)ctx;
-    if (strstr(data, "[ADC][test_filter.c:") != NULL) ++calls;
-    return n;
-}
+#include <errno.h>
 
 int main(void)
 {
-    unsigned mask = 0;
-    tinylog_set_clock(tick);
-    tinylog_set_output(capture, NULL);
-    LOG_DEBUG("%u", mask |= 1u);
-    LOG_INFO("%u", mask |= 2u);
-    LOG_WARN("%u", mask |= 4u);
-    LOG_ERROR("%u", mask |= 8u);
-#if TINYLOG_MODULE_MIN_LEVEL == TINYLOG_FILTER_OFF
-    const unsigned expected = 0, count = 0;
-#elif TINYLOG_MODULE_MIN_LEVEL == TINYLOG_FILTER_WARN
-    const unsigned expected = 12, count = 2;
-#else
-    const unsigned expected = 14, count = 3;
-#endif
-    if (mask != expected || ticks != count || calls != count) {
-        fprintf(stderr, "mask=%u ticks=%u calls=%u\n", mask, ticks, calls);
-        return 1;
-    }
+    char dir[256];
+    char path[512];
+    test_make_tmpdir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/filter.log", dir);
+
+    tl_config cfg = TL_CONFIG_DEFAULT_INIT;
+    cfg.path = path;
+    cfg.level = TL_WARN;
+
+    tl_logger *log = NULL;
+    CHECK(tl_open(&log, &cfg) == 0);
+    CHECK(tl_get_level(log) == TL_WARN);
+
+    CHECK(tl_debug(log, "d1") == 0);
+    CHECK(tl_info(log, "i1") == 0);
+    CHECK(tl_warn(log, "w1") == 0);
+    CHECK(tl_error(log, "e1") == 0);
+    CHECK(tl_fatal(log, "f1") == 0);
+
+    CHECK(tl_enabled(log, TL_INFO) == 0);
+    CHECK(tl_enabled(log, TL_WARN) == 1);
+
+    CHECK(tl_set_level(log, TL_DEBUG) == 0);
+    CHECK(tl_get_level(log) == TL_DEBUG);
+    CHECK(tl_enabled(log, TL_DEBUG) == 1);
+    CHECK(tl_debug(log, "d2") == 0);
+    CHECK(tl_set_level(log, TL_FATAL) == 0);
+    CHECK(tl_error(log, "e2") == 0);
+    CHECK(tl_fatal(log, "f2") == 0);
+    CHECK(tl_set_level(log, (tl_level)99) == -EINVAL);
+    CHECK(tl_get_level(log) == TL_FATAL);
+    tl_close(log);
+
+    char *content = test_read_file(path, NULL);
+    CHECK(content != NULL);
+    CHECK(test_count_lines(content) == 5);
+    CHECK(strstr(content, "] w1\n") != NULL);
+    CHECK(strstr(content, "] e1\n") != NULL);
+    CHECK(strstr(content, "] f1\n") != NULL);
+    CHECK(strstr(content, "] d2\n") != NULL);
+    CHECK(strstr(content, "] f2\n") != NULL);
+    CHECK(strstr(content, "] d1\n") == NULL);
+    CHECK(strstr(content, "] i1\n") == NULL);
+    CHECK(strstr(content, "] e2\n") == NULL);
+
+    free(content);
+    test_remove_tree(dir);
+    puts("test_filter: ok");
     return 0;
 }

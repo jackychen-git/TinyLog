@@ -1,65 +1,82 @@
 cmake_minimum_required(VERSION 3.16)
-project(TinyLog VERSION 1.0.0 LANGUAGES C)
+project(TinyLog VERSION 2.0.0 LANGUAGES C)
 
-option(TINYLOG_BUILD_EXAMPLES "Build host examples" OFF)
-option(TINYLOG_BUILD_TESTS "Build host regression tests" OFF)
-option(TINYLOG_ENABLE_ASYNC "Use a single-context FIFO" OFF)
-option(TINYLOG_ENABLE_FREERTOS "Use a FreeRTOS output task" OFF)
-option(TINYLOG_ENABLE_COLOR "Color severity labels" OFF)
-option(TINYLOG_ENABLE_STDOUT "Fall back to stdout" ON)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
-if(TINYLOG_ENABLE_FREERTOS AND TINYLOG_ENABLE_ASYNC)
-    message(FATAL_ERROR "FreeRTOS and bare-metal async modes are mutually exclusive")
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(TINYLOG_IS_TOP_LEVEL ON)
+else()
+    set(TINYLOG_IS_TOP_LEVEL OFF)
 endif()
 
-add_library(tinylog STATIC src/tinylog.c)
+option(TINYLOG_BUILD_TESTS "Build TinyLog unit tests" ${TINYLOG_IS_TOP_LEVEL})
+option(TINYLOG_BUILD_EXAMPLES "Build TinyLog examples" ${TINYLOG_IS_TOP_LEVEL})
+
+find_package(Threads REQUIRED)
+
+add_library(tinylog src/tlog.c)
 add_library(TinyLog::tinylog ALIAS tinylog)
-target_include_directories(tinylog PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+
+target_include_directories(tinylog PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(tinylog PUBLIC c_std_99)
-foreach(flag ASYNC FREERTOS COLOR STDOUT)
-    target_compile_definitions(tinylog PUBLIC TINYLOG_ENABLE_${flag}=$<BOOL:${TINYLOG_ENABLE_${flag}}>)
-endforeach()
-foreach(setting MIN_LEVEL BUFFER_SIZE QUEUE_DEPTH TASK_STACK_DEPTH TASK_PRIORITY)
-    if(DEFINED TINYLOG_${setting})
-        target_compile_definitions(tinylog PUBLIC TINYLOG_${setting}=${TINYLOG_${setting}})
-    endif()
-endforeach()
+target_link_libraries(tinylog PUBLIC Threads::Threads)
+set_target_properties(tinylog PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-if(TINYLOG_ENABLE_FREERTOS)
-    if(NOT TARGET freertos_kernel)
-        message(FATAL_ERROR "Define a configured freertos_kernel target before adding TinyLog")
-    endif()
-    target_link_libraries(tinylog PUBLIC freertos_kernel)
-endif()
-
-if(TINYLOG_BUILD_EXAMPLES)
-    if(TINYLOG_ENABLE_FREERTOS)
-        add_executable(tinylog_freertos examples/freertos/main.c)
-        target_link_libraries(tinylog_freertos PRIVATE TinyLog::tinylog)
-    else()
-        add_executable(tinylog_basic examples/basic/main.c)
-        add_executable(tinylog_modules examples/modules/main.c examples/modules/adc.c examples/modules/i2c.c)
-        target_link_libraries(tinylog_basic PRIVATE TinyLog::tinylog)
-        target_link_libraries(tinylog_modules PRIVATE TinyLog::tinylog)
-    endif()
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(tinylog PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 if(TINYLOG_BUILD_TESTS)
     enable_testing()
-    # Build each configuration separately, independent of the consumer's settings.
-    function(tinylog_test name source)
-        add_executable(${name} tests/${source} src/tinylog.c)
-        target_include_directories(${name} PRIVATE include)
-        target_compile_features(${name} PRIVATE c_std_99)
-        target_compile_definitions(${name} PRIVATE TINYLOG_ENABLE_STDOUT=0 ${ARGN})
+    foreach(name test_file test_filter test_rotate test_threads)
+        add_executable(${name} tests/${name}.c)
+        target_link_libraries(${name} PRIVATE TinyLog::tinylog)
+        if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
         add_test(NAME ${name} COMMAND ${name})
-    endfunction()
-    tinylog_test(sync test_output.c)
-    tinylog_test(color test_output.c TINYLOG_ENABLE_COLOR=1)
-    tinylog_test(bounds test_output.c TINYLOG_BUFFER_SIZE=64)
-    tinylog_test(filter test_filter.c TINYLOG_MIN_LEVEL=TINYLOG_FILTER_INFO)
-    tinylog_test(module test_filter.c TINYLOG_MODULE_MIN_LEVEL=TINYLOG_FILTER_WARN)
-    tinylog_test(muted test_filter.c TINYLOG_MODULE_MIN_LEVEL=TINYLOG_FILTER_OFF)
-    tinylog_test(async_one test_queue.c TINYLOG_ENABLE_ASYNC=1 TINYLOG_QUEUE_DEPTH=1)
-    tinylog_test(async_three test_queue.c TINYLOG_ENABLE_ASYNC=1 TINYLOG_QUEUE_DEPTH=3)
+    endforeach()
 endif()
+
+if(TINYLOG_BUILD_EXAMPLES)
+    add_executable(tinylog_example examples/basic/main.c)
+    target_link_libraries(tinylog_example PRIVATE TinyLog::tinylog)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(tinylog_example PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
+# --- install / export -------------------------------------------------------
+
+install(TARGETS tinylog EXPORT TinyLogTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+set(TINYLOG_CMAKE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/TinyLog")
+
+configure_package_config_file(
+    cmake/TinyLogConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/TinyLogConfig.cmake"
+    INSTALL_DESTINATION "${TINYLOG_CMAKE_INSTALL_DIR}")
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/TinyLogConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/TinyLogConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/TinyLogConfigVersion.cmake"
+    DESTINATION "${TINYLOG_CMAKE_INSTALL_DIR}")
+install(EXPORT TinyLogTargets
+    FILE TinyLogTargets.cmake
+    NAMESPACE TinyLog::
+    DESTINATION "${TINYLOG_CMAKE_INSTALL_DIR}")
+
+configure_file(cmake/tinylog.pc.in "${CMAKE_CURRENT_BINARY_DIR}/tinylog.pc" @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/tinylog.pc"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
