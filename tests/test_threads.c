@@ -67,6 +67,7 @@ int main(void)
         cursor = nl + 1;
     }
     CHECK(lines == (size_t)THREADS * LINES);
+    free(content);
     test_remove_tree(dir);
     puts("test_threads: ok");
     return 0;
