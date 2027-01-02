@@ -95,6 +95,7 @@ int main(void)
 
     tlog_debug("filtered-debug %d", 1);
     tlog_info("hello %s", "info");
+    tlog_info("no-args-msg");
     tlog_notice("%s", "notice-msg");
     tlog_warn("%s", "warn-msg");
     tlog_error("%s", "error-msg");
@@ -177,6 +178,7 @@ int main(void)
     text = test_read_file(root_path, &len);
     CHECK(text != NULL);
     CHECK(strstr(text, "hello info") != NULL);
+    CHECK(strstr(text, "no-args-msg") != NULL);
     CHECK(strstr(text, "notice-msg") != NULL);
     CHECK(strstr(text, "warn-msg") != NULL);
     CHECK(strstr(text, "error-msg") != NULL);

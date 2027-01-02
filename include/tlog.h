@@ -74,8 +74,22 @@ struct tlog_loginfo {
 #define BASE_FILE_NAME (__FILE__)
 #endif
 
-#define tlog(level, format, ...) \
-    tlog_ext((level), BASE_FILE_NAME, __LINE__, __func__, NULL, (format), ##__VA_ARGS__)
+#define TINYLOG_COMPAT_TLOG_2(level, format) \
+    tlog_ext((level), BASE_FILE_NAME, __LINE__, __func__, NULL, (format))
+#define TINYLOG_COMPAT_TLOG_N(level, format, ...) \
+    tlog_ext((level), BASE_FILE_NAME, __LINE__, __func__, NULL, (format), __VA_ARGS__)
+#define TINYLOG_COMPAT_TLOG_SELECT(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, \
+                                   _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, \
+                                   NAME, ...) NAME
+#define tlog(...) \
+    TINYLOG_COMPAT_TLOG_SELECT(__VA_ARGS__, \
+        TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, \
+        TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, \
+        TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, \
+        TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, \
+        TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, \
+        TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, TINYLOG_COMPAT_TLOG_N, \
+        TINYLOG_COMPAT_TLOG_2, TINYLOG_COMPAT_TLOG_INVALID)(__VA_ARGS__)
 
 int tlog_ext(tlog_level level, const char *file, int line, const char *func,
              void *userptr, const char *format, ...)
@@ -192,12 +206,12 @@ private:
 #define tlog_out(stream) TlogOut(stream).Stream()
 
 #else /* !__cplusplus */
-#define tlog_debug(...) tlog(TLOG_DEBUG, ##__VA_ARGS__)
-#define tlog_info(...) tlog(TLOG_INFO, ##__VA_ARGS__)
-#define tlog_notice(...) tlog(TLOG_NOTICE, ##__VA_ARGS__)
-#define tlog_warn(...) tlog(TLOG_WARN, ##__VA_ARGS__)
-#define tlog_error(...) tlog(TLOG_ERROR, ##__VA_ARGS__)
-#define tlog_fatal(...) tlog(TLOG_FATAL, ##__VA_ARGS__)
+#define tlog_debug(...) tlog(TLOG_DEBUG, __VA_ARGS__)
+#define tlog_info(...) tlog(TLOG_INFO, __VA_ARGS__)
+#define tlog_notice(...) tlog(TLOG_NOTICE, __VA_ARGS__)
+#define tlog_warn(...) tlog(TLOG_WARN, __VA_ARGS__)
+#define tlog_error(...) tlog(TLOG_ERROR, __VA_ARGS__)
+#define tlog_fatal(...) tlog(TLOG_FATAL, __VA_ARGS__)
 #endif /* __cplusplus */
 
 #endif /* TLOG_H */
